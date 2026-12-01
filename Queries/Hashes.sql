@@ -11,4 +11,7 @@ SET MD5    = h.MD5,
     SHA256 = h.SHA256
 FROM read_csv(getenv('HASHFILE'), header = true, all_varchar = true) AS h
 WHERE n.Path  = h.Path
-  AND n.Inode = h.Inode;
+  AND n.Inode = h.Inode
+  AND n.Status = 'Allocated'
+  AND n.Type = 'Regular File'
+  AND NOT n.Orphan;

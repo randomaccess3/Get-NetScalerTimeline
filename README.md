@@ -4,6 +4,93 @@
 
 Automated File System Timeline Creation for NetScaler ADC/Gateway (DFIR)
 
+There are two entry points: the cross-platform Python CLI below and the original Windows PowerShell script. The Python CLI uses `pytsk3`, libvmdk's `pyvmdk` bindings, and the DuckDB Python package directly. It does **not** launch TSK tools, Perl, PowerShell, or the bundled DuckDB executable.
+
+## Python version (Windows, Linux, macOS)
+
+### Installation
+
+Use Python 3.10 or later in a virtual environment. On Linux/macOS:
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+On Windows (PowerShell):
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+```
+
+`libvmdk-python` installs the module named `pyvmdk`. Both it and `pytsk3` are compiled native bindings, not pure Python. If compatible wheels are unavailable for your OS, architecture, and Python version, installation needs a supported C/C++ toolchain and Python development headers; consult the upstream [pytsk3](https://github.com/py4n6/pytsk) and [libvmdk build instructions](https://github.com/libyal/libvmdk/wiki/Building). The other dependencies are `duckdb` and `openpyxl`.
+
+The implementation is portable, but native-binding integration has only been verified on Linux with Python 3.12. Windows and macOS need platform-specific verification before production use. No administrator privileges are required to analyze readable image files.
+
+### Usage
+
+```sh
+# VMDK descriptor (all referenced extents must be available)
+python get_netscaler_timeline.py /evidence/NetScaler.vmdk --output-dir /cases/IR-001 --hash
+
+# RAW RAM-disk image, with an inclusive UTC date window for CSV/XLSX only
+python get_netscaler_timeline.py /evidence/md0.img --start-date 2026-09-01 --end-date 2026-10-01
+
+# Optional DuckDB browser UI; may download an extension
+python get_netscaler_timeline.py /evidence/NetScaler.vmdk --ui
+```
+
+The image path is required; there are no Windows-only dialogs. `--output-dir` defaults to the current directory. Each run atomically creates a unique directory under `<output-dir>/Get-NetScalerTimeline/<UTC-timestamp>-<unique-suffix>/`, without overwriting earlier runs. Input images are opened read-only and are never trimmed or modified.
+
+The Python version provides:
+
+* RAW UFS1/UFS2 detection, FreeBSD MBR slices with nested BSD disk labels (relative or absolute partition starts), and standalone BSD disk labels. Mount points come from the UFS superblock.
+* VMDK logical-disk reads through libvmdk, including split flat extents and supported sparse/compressed formats. Snapshot parents are opened using descriptor hints, with CID validation and cycle detection. Missing parents or extents are fatal, not silently treated as zeroes. A descriptor-less flat VMDK can be opened as RAW; always use the descriptor for split images.
+* Allocated/deleted entries, symbolic link targets, virtual orphan directories, bodyfiles, sorted UTC CSV/XLSX timelines, and optional chunked MD5/SHA256 hashing. Deleted and orphan files are not hashed or extracted. Hardlinks share cached hashes within each filesystem.
+* Byte-for-byte log extraction with SHA256 manifests, gzip decompression into separate UTF-8 working copies, and the existing `Logs`/`LogPoisoning` analysis.
+* The existing `NetScaler` table, `Timeline` view, and threat-hunting SQL. The database always includes all dates; date filters apply only to CSV/XLSX. Equal timestamps for a file are grouped into `macb` flags in the CSV/XLSX, as with mactime. Undated birth-only events are omitted.
+
+The output layout follows the PowerShell version with these differences:
+
+```text
+<run-directory>/
+├── Transcript.txt
+├── mmls/*.json                         Partition summaries; offsets explicitly in bytes
+├── fsstat/*.json                       UFS metadata summaries (not full fsstat dumps)
+├── fls/
+│   ├── 1-fls_<byte-offset>.body
+│   ├── 1-fls.body                      Original filename bytes; controls escaped
+│   └── 1-fls_utf8.body                 UTF-8 database input
+├── Timeline/
+│   ├── 2-mactime-timeline.csv          Generated in Python, despite the compatibility filename
+│   ├── NetScalerTimeline.xlsx         If data plus header fit the Excel row limit
+│   └── DuckDB/Database/Bodyfile.duckdb
+├── Logs/
+│   ├── raw/fs-<byte-offset>/*          Unmodified evidence copies
+│   ├── utf8/fs-<byte-offset>/*         Decompressed working copies
+│   └── SHA256.csv                     Relative evidence-copy paths and hashes
+└── Hashes/FileHashes.csv              Only with --hash
+```
+
+Working log filenames retain `.gz` even though their content is decompressed, so compressed/plain versions cannot overwrite each other. Invalid UTF-8 lines are decoded as Latin-1, with warnings; original bodyfile and log bytes remain available. In displayed/bodyfile paths, backslashes are doubled, control bytes become `\xNN`, and XML-invalid Unicode noncharacters become `\ufffe`/`\uffff`. Pipe characters are retained. XLSX values are explicitly text, not formulas. Header colors use `Config.json`; font colors accept basic names or six-digit RGB hex.
+
+Exit codes are `0` for complete analysis, `1` for fatal input/database/export/UI errors, `2` for completed but **incomplete** analysis with file/directory read or extraction errors, and `130` for interrupted analysis. Details are written to `Transcript.txt`; do not treat partial output as complete evidence coverage.
+
+Limitations: support for VMDK variants follows the installed libvmdk version. Physical-device images and nonzero extent offsets are rejected; the latter are not reliably honored by libvmdk. Parent hints must resolve on the analysis machine. Filesystems with identical recorded mount points are rejected to prevent ambiguous path/inode hash joins. TSK still may not expose UFS birth times. The acquisition cautions and RAM-disk/log-retention limitations below also apply to Python. The UI is opt-in and keeps the process running until Ctrl+C; all other processing works offline once dependencies are installed.
+
+### Development checks
+
+```sh
+python -m unittest discover -s tests -v
+```
+
+Tests use small compressed, synthetic UFS1/UFS2 fixtures and construct temporary RAW, partitioned, split-VMDK, and sparse/snapshot images. No TSK executables, Perl, or image-conversion programs are needed.
+
+## Original PowerShell version
+
 Get-NetScalerTimeline.ps1 is a PowerShell script utilized to simplify the creation of a File System Timeline of a NetScaler VMDK Disk Image or RAW File System Image (UFS), e.g. of the RAM disk `/dev/md0`. The results are imported into [DuckDB](https://duckdb.org/) for fast threat hunting with SQL, including the persistent locations used by web shells and the log poisoning technique of CVE-2026-88771.
 
 ![Get-NetScalerTimeline](Screenshots/01.png)  
