@@ -72,7 +72,7 @@ Tested on Windows 11 Pro (x64) with Windows PowerShell 5.1 and PowerShell 7.7.0.
 ### Python
 
 The Python implementation from the `python-tsk-port` branch is also included as
-`get_netscaler_timeline.py`. It uses native Python bindings for TSK, libvmdk and
+`Get-NetScalerTimeline.py`, matching the PowerShell script's basename. It uses native Python bindings for TSK, libvmdk and
 DuckDB; it does not invoke PowerShell, Perl or forensic command-line tools.
 Use Python 3.10+ and install into a virtual environment:
 
@@ -86,13 +86,16 @@ Native bindings may require a compiler and the platform's development headers
 if wheels are unavailable. For optional YARA scanning, install
 `requirements-yara.txt` instead; it adds `yara-python` and `pyzipper`.
 
-PowerShell YARA scanning instead requires the YARA command-line tool and the
-managed .NET library **SharpZipLib** for password-protected ZIPs. The built-in
+PowerShell YARA scanning instead requires the YARA command-line tool. For
+password-protected ZIP archives, it uses the optional managed .NET library
+**SharpZipLib**. The built-in
 PowerShell `Compress-Archive` module has no password/encryption option.
-Provide a compatible `ICSharpCode.SharpZipLib.dll` and its runtime dependencies
-under `Tools/SharpZipLib/`; these are only needed when scanning is enabled.
-No 7-Zip executable is used, and archive dependencies are not automatically
-downloaded. See the YARA section below for rule licensing and evidence handling.
+If SharpZipLib is unavailable, the script warns at startup, continues scanning
+and records match details, but does **not** export matching files to archives.
+To enable archives, provide a compatible `ICSharpCode.SharpZipLib.dll` and its
+runtime dependencies under `Tools/SharpZipLib/`; they are not automatically
+downloaded. No 7-Zip executable is used. See the YARA section below for rule
+licensing and evidence handling.
 Alternatively, supply `-SharpZipLibPath "C:\Libraries\ICSharpCode.SharpZipLib.dll"`.
 Choose the assembly and dependencies compatible with your PowerShell/.NET
 runtime; the managed library is not bundled.
@@ -196,7 +199,7 @@ RAW file system image of the RAM disk (`/dev/md0`), incl. MD5 and SHA256 file ha
 Supply explicit roles instead of guessing them from filenames:
 
 ```bash
-python get_netscaler_timeline.py --ramdisk md0.img --persistent-disk da0.img --output-dir ./case --json --csv
+python Get-NetScalerTimeline.py --ramdisk md0.img --persistent-disk da0.img --output-dir ./case --json --csv
 ```
 
 ```powershell
@@ -225,8 +228,8 @@ and intermediate evidence copies remain separated.
 Scanning is **off by default** (`N`). Enable it explicitly:
 
 ```bash
-python get_netscaler_timeline.py evidence.img --yara Y --json --csv
-python get_netscaler_timeline.py --ramdisk md0.img --persistent-disk da0.img --yara
+python Get-NetScalerTimeline.py evidence.img --yara Y --json --csv
+python Get-NetScalerTimeline.py --ramdisk md0.img --persistent-disk da0.img --yara
 ```
 
 ```powershell
@@ -261,10 +264,16 @@ is for safe sample handling, not confidential storage. Do not execute matches;
 use an isolated analysis environment. Abrupt process termination or a host
 crash can leave temporary files, so use a protected temporary volume.
 
+With PowerShell, if SharpZipLib is not available at startup, the script warns
+and continues scanning but does not export matching sample files. Match records
+identify this with an empty archive path and a `QuarantineStatus` explaining
+the skipped archive. Python's `pyzipper` dependency is declared in
+`requirements-yara.txt`.
+
 ### JSON and CSV exports
 
 ```bash
-python get_netscaler_timeline.py evidence.img --hash --json --csv
+python Get-NetScalerTimeline.py evidence.img --hash --json --csv
 ```
 
 ```powershell

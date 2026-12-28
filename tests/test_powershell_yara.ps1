@@ -13,6 +13,7 @@ $null = New-Item -ItemType Directory -Path $script:testRoot -Force
 $script:tempDirectories = New-Object System.Collections.Generic.List[string]
 $script:processMode = 'Match'
 $script:icatFailure = $false
+$script:zipUnavailable = $false
 $script:capturedArguments = New-Object System.Collections.Generic.List[object]
 $script:workIndex = 0
 
@@ -73,6 +74,7 @@ function New-NetScalerYaraPrivateWorkDirectory
 
 function Get-NetScalerSharpZipLibTypes
 {
+    if ($script:zipUnavailable) { throw 'Mock SharpZipLib is not installed' }
     [PSCustomObject]@{
         ZipOutputStream = [YaraTestZip.MockZipOutputStream]
         ZipEntry = [YaraTestZip.MockZipEntry]
@@ -228,6 +230,15 @@ try
         Assert-True ($archiveContent -match 'password=infected;aes=256;entry=same\.php_[0-9a-f]{64}') 'managed writer receives the expected password, AES size and entry name'
     }
     Assert-True (($script:tempDirectories | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 0) 'private plaintext work directories are removed after success'
+
+    $script:zipUnavailable = $true
+    $noZipOutput = Join-Path $script:testRoot 'no-zip-library-output'
+    $noZipRecords = @(Invoke-NetScalerYaraScan -Files @((New-TestFileRecord -SourceImage 'disk-a' -Role 'ram' -Path '/var/no-zip.php' -Inode '6')) -RuleDirectory $rulesDirectory -YaraPath $yaraPath -SharpZipLibPath 'missing.dll' -OutputDirectory $noZipOutput)
+    $script:zipUnavailable = $false
+    Assert-True ($noZipRecords.Count -eq 1) 'YARA scanning continues when the ZIP dependency is unavailable'
+    Assert-True (!$noZipRecords[0].EncryptedArchive -and $noZipRecords[0].QuarantineStatus -match 'Not exported') 'matching evidence is reported but not exported without the ZIP dependency'
+    Assert-True (@(Get-ChildItem -LiteralPath $noZipOutput -Filter '*.zip' -File -Recurse).Count -eq 0) 'no sample archive is created without the ZIP dependency'
+    Assert-True (($script:tempDirectories | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 0) 'temporary plaintext is removed when ZIP support is unavailable'
 
     $archiveFailureOutput = Join-Path $script:testRoot 'archive-failure-output'
     [YaraTestZip.MockZipOutputStream]::FailOnFinish = $true

@@ -247,7 +247,7 @@ function Export-NetScalerYaraResults
     }
     else
     {
-        Set-Content -LiteralPath $matchCsv -Value '"EvidencePath","SourceImage","Role","FilesystemOffset","Inode","Status","AccessTime","ModificationTime","ChangeTime","BirthTime","SHA1","SHA256","RuleName","Namespace","RuleSource","Author","Metadata","EncryptedArchive"' -Encoding UTF8
+        Set-Content -LiteralPath $matchCsv -Value '"EvidencePath","SourceImage","Role","FilesystemOffset","Inode","Status","AccessTime","ModificationTime","ChangeTime","BirthTime","SHA1","SHA256","RuleName","Namespace","RuleSource","Author","Metadata","EncryptedArchive","QuarantineStatus"' -Encoding UTF8
     }
     ConvertTo-Json -InputObject ([object[]]$MatchRecords) -Depth 8 | Set-Content -LiteralPath $matchJson -Encoding UTF8
 
@@ -287,7 +287,15 @@ function Invoke-NetScalerYaraScan
         $rules = @(Get-ChildItem -LiteralPath $RuleDirectory -Filter '*.yar' -File | Sort-Object Name)
         if ($rules.Count -eq 0) { throw "No YARA rules found in $RuleDirectory" }
         if (!(Test-Path -LiteralPath $YaraPath -PathType Leaf)) { throw "YARA executable not found: $YaraPath" }
-        $zipTypes = Get-NetScalerSharpZipLibTypes -DllPath $SharpZipLibPath
+        $zipTypes = $null
+        try { $zipTypes = Get-NetScalerSharpZipLibTypes -DllPath $SharpZipLibPath }
+        catch
+        {
+            if ($script:SharpZipAvailable -ne $false)
+            {
+                Write-Warning "SharpZipLib is unavailable ($($_.Exception.Message)); YARA matches will be reported, but matching files will not be exported to ZIP archives."
+            }
+        }
 
         $compileProbe = Join-Path $workDirectory 'compile-probe.bin'
         [System.IO.File]::WriteAllBytes($compileProbe, [byte[]]@())
@@ -306,6 +314,7 @@ function Invoke-NetScalerYaraScan
         foreach ($file in $Files)
         {
             $index++
+            $archivePath = $null
             $temporaryFile = Join-Path $workDirectory ('evidence-{0:D8}.bin' -f $index)
             try
             {
@@ -350,6 +359,8 @@ function Invoke-NetScalerYaraScan
 
                 if ($rawMatches.Count -gt 0)
                 {
+                    if ($zipTypes)
+                    {
                     $safeName = $name -replace '[^A-Za-z0-9._-]', '_'
                     if (!$safeName -or $safeName -eq '.' -or $safeName -eq '..') { $safeName = 'evidence.bin' }
                     if ($safeName.Length -gt 100) { $safeName = $safeName.Substring(0, 100) }
@@ -409,6 +420,7 @@ function Invoke-NetScalerYaraScan
                         }
                         if (!(Test-Path -LiteralPath $archivePath -PathType Leaf)) { throw "SharpZipLib did not produce archive for $evidencePath" }
                     }
+                    }
 
                     foreach ($raw in $rawMatches)
                     {
@@ -431,6 +443,7 @@ function Invoke-NetScalerYaraScan
                             Author = $raw.Author
                             Metadata = ($raw.Metadata | ConvertTo-Json -Compress)
                             EncryptedArchive = $archivePath
+                            QuarantineStatus = if ($archivePath) { 'Encrypted ZIP created' } else { 'Not exported: SharpZipLib unavailable' }
                         })
                     }
                 }

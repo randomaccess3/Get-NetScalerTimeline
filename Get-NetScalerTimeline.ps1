@@ -526,16 +526,22 @@ if ($Yara -eq 'Y')
     {
         $script:SharpZipLibPath = Join-Path $SCRIPT_DIR 'Tools\SharpZipLib\ICSharpCode.SharpZipLib.dll'
     }
-    $sharpZipFailure = $null
+    $script:SharpZipAvailable = $true
+    $script:SharpZipWarning = $null
     try
     {
         $null = Get-NetScalerSharpZipLibTypes -DllPath $script:SharpZipLibPath
     }
-    catch { $sharpZipFailure = $_.Exception.Message }
-
-    if (!$script:YaraPath -or $sharpZipFailure)
+    catch
     {
-        $message = if (!$script:YaraPath) { "YARA scan requires yara64.exe or yara.exe." } else { $sharpZipFailure }
+        $script:SharpZipAvailable = $false
+        $script:SharpZipWarning = "SharpZipLib is unavailable ($($_.Exception.Message)); YARA matches will be reported, but matching files will not be exported to ZIP archives."
+        Write-Warning $script:SharpZipWarning
+    }
+
+    if (!$script:YaraPath)
+    {
+        $message = "YARA scan requires yara64.exe or yara.exe."
         New-Item -ItemType Directory -Path "$OUTPUT_FOLDER\YARA" -Force | Out-Null
         [PSCustomObject]@{ EvidencePath = $null; Error = $message } | Export-Csv "$OUTPUT_FOLDER\YARA\Errors.csv" @CsvParams
         Write-Host "[Error] $message" -ForegroundColor Red
@@ -611,6 +617,10 @@ New-Item "$OUTPUT_FOLDER" -ItemType Directory -Force | Out-Null
 
 # Create a record of your PowerShell session to a text file
 Start-Transcript -Path "$OUTPUT_FOLDER\Transcript.txt"
+if ($Yara -eq 'Y' -and !$script:SharpZipAvailable)
+{
+    Write-Host "[Warning] $script:SharpZipWarning" -ForegroundColor Yellow
+}
 
 # Get Start Time
 $script:StartTime = (Get-Date)

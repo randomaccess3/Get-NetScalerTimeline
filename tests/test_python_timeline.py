@@ -17,6 +17,7 @@ import importlib.util
 import json
 from pathlib import Path
 import struct
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -27,7 +28,12 @@ import duckdb
 from openpyxl import load_workbook
 import pytsk3
 
-import get_netscaler_timeline as app
+_MODULE_SPEC = importlib.util.spec_from_file_location(
+    "get_netscaler_timeline", Path(__file__).parents[1] / "Get-NetScalerTimeline.py"
+)
+app = importlib.util.module_from_spec(_MODULE_SPEC)
+sys.modules[_MODULE_SPEC.name] = app
+_MODULE_SPEC.loader.exec_module(app)
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
