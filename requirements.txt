@@ -1,0 +1,4 @@
+pytsk3>=20231007
+libvmdk-python>=20240510
+duckdb>=1.2.0
+openpyxl>=3.1.0
