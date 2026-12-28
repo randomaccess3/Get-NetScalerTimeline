@@ -1,0 +1,3 @@
+-r requirements.txt
+yara-python>=4.5.4
+pyzipper>=0.3.6

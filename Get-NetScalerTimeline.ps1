@@ -1,4 +1,4 @@
-﻿# Get-NetScalerTimeline
+# Get-NetScalerTimeline
 #
 # @author:    Martin Willing
 # @copyright: Copyright (c) 2026 Martin Willing. Licensed under the MIT license.
@@ -74,6 +74,24 @@
 .PARAMETER Path
   Optional. Specifies the path to the disk image. Either the flat extent (*-flat.vmdk) or the descriptor file (*.vmdk) of a flat/VMFS disk, or a RAW image (*.img, *.raw, *.dd, *.bin), e.g. of the NetScaler RAM disk /dev/md0. If omitted, a file dialog opens.
 
+.PARAMETER RamDisk
+  Optional. RAM disk image used together with -PersistentDisk; incompatible with -Path.
+
+.PARAMETER PersistentDisk
+  Optional. Persistent disk image used together with -RamDisk; incompatible with -Path.
+
+.PARAMETER Yara
+  Optional. Run YARA against readable allocated and recoverable deleted regular files. Y/N; default N.
+
+.PARAMETER SharpZipLibPath
+  Optional. Path to a manually provisioned ICSharpCode.SharpZipLib.dll. Used only with -Yara Y; defaults to Tools\SharpZipLib\ICSharpCode.SharpZipLib.dll beside this script.
+
+.PARAMETER Json
+  Optional. Export collected structured results to Results.json.
+
+.PARAMETER Csv
+  Optional. Export collected structured results to Results.csv.
+
 .PARAMETER OutputDir
   Optional. Specifies the output directory. Default is "$env:USERPROFILE\Desktop".
 
@@ -133,6 +151,12 @@ Param(
     [String]$Path,
 
     [Parameter(Mandatory = $false)]
+    [String]$RamDisk,
+
+    [Parameter(Mandatory = $false)]
+    [String]$PersistentDisk,
+
+    [Parameter(Mandatory = $false)]
     [String]$OutputDir,
 
     [Parameter(Mandatory = $false)]
@@ -144,10 +168,38 @@ Param(
     [String]$EndDate,
 
     [Parameter(Mandatory = $false)]
-    [Switch]$Hash
+    [Switch]$Hash,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateSet('Y', 'N')]
+    [String]$Yara = 'N',
+
+    [Parameter(Mandatory = $false)]
+    [String]$SharpZipLibPath,
+
+    [Parameter(Mandatory = $false)]
+    [Alias('-json')]
+    [Switch]$Json,
+
+    [Parameter(Mandatory = $false)]
+    [Alias('-csv')]
+    [Switch]$Csv,
+
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [String[]]$RemainingArguments
 )
 
 #endregion CmdletBinding
+
+foreach ($argument in $RemainingArguments)
+{
+    switch ($argument.ToLowerInvariant())
+    {
+        '--json' { $Json = $true }
+        '--csv'  { $Csv = $true }
+        default  { throw "Unsupported command-line argument: $argument" }
+    }
+}
 
 #############################################################################################################################################################################################
 #############################################################################################################################################################################################
@@ -345,7 +397,7 @@ Function Get-TSKFileHash
 
     if ($Process.ExitCode -ne 0)
     {
-        return [PSCustomObject]@{ MD5 = $null; SHA256 = $null; Error = $StdErr.Result }
+        return [PSCustomObject]@{ MD5 = $null; SHA256 = $null; Error = "icat exit code $($Process.ExitCode): $($StdErr.Result)" }
     }
 
     [PSCustomObject]@{
@@ -447,11 +499,61 @@ if (!(Get-Module -ListAvailable -Name ImportExcel))
     Exit
 }
 
+if (($RamDisk -and !$PersistentDisk) -or (!$RamDisk -and $PersistentDisk))
+{
+    Write-Host "[Error] -RamDisk and -PersistentDisk must be provided together." -ForegroundColor Red
+    Exit 1
+}
+if ($Path -and ($RamDisk -or $PersistentDisk))
+{
+    Write-Host "[Error] -Path is mutually exclusive with -RamDisk/-PersistentDisk." -ForegroundColor Red
+    Exit 1
+}
+if ($RamDisk -and $PersistentDisk -and
+    [IO.Path]::GetFullPath($RamDisk).Equals([IO.Path]::GetFullPath($PersistentDisk), [StringComparison]::OrdinalIgnoreCase))
+{
+    throw "-RamDisk and -PersistentDisk must identify different images."
+}
+
+if ($Yara -eq 'Y')
+{
+    $script:YaraPath = $null
+    foreach ($candidate in @((Get-Command yara64.exe -ErrorAction SilentlyContinue), (Get-Command yara.exe -ErrorAction SilentlyContinue)))
+    {
+        if ($candidate) { $script:YaraPath = $candidate.Source; break }
+    }
+    if (!$script:SharpZipLibPath)
+    {
+        $script:SharpZipLibPath = Join-Path $SCRIPT_DIR 'Tools\SharpZipLib\ICSharpCode.SharpZipLib.dll'
+    }
+    $script:SharpZipAvailable = $true
+    $script:SharpZipWarning = $null
+    try
+    {
+        $null = Get-NetScalerSharpZipLibTypes -DllPath $script:SharpZipLibPath
+    }
+    catch
+    {
+        $script:SharpZipAvailable = $false
+        $script:SharpZipWarning = "SharpZipLib is unavailable ($($_.Exception.Message)); YARA matches will be reported, but matching files will not be exported to ZIP archives."
+        Write-Warning $script:SharpZipWarning
+    }
+
+    if (!$script:YaraPath)
+    {
+        $message = "YARA scan requires yara64.exe or yara.exe."
+        New-Item -ItemType Directory -Path "$OUTPUT_FOLDER\YARA" -Force | Out-Null
+        [PSCustomObject]@{ EvidencePath = $null; Error = $message } | Export-Csv "$OUTPUT_FOLDER\YARA\Errors.csv" @CsvParams
+        Write-Host "[Error] $message" -ForegroundColor Red
+        Exit 1
+    }
+}
+
 # Add the required MessageBox class (Windows PowerShell)
 Add-Type -AssemblyName System.Windows.Forms
 
 # Select Disk Image (VMDK or RAW)
-if(!($Path))
+if(!($Path) -and !($RamDisk) -and !($PersistentDisk))
 {
     Function Get-DiskImage($InitialDirectory)
     {
@@ -482,8 +584,21 @@ else
     $script:DiskImage = $Path
 }
 
+# Input image roles used for provenance. Paired mode is analyzed together below.
+if ($RamDisk -and $PersistentDisk)
+{
+    $script:InputImages = @(
+        [PSCustomObject]@{ Path = $RamDisk; Role = 'RAM' },
+        [PSCustomObject]@{ Path = $PersistentDisk; Role = 'Persistent' }
+    )
+}
+elseif ($script:DiskImage)
+{
+    $script:InputImages = @([PSCustomObject]@{ Path = $script:DiskImage; Role = 'Image' })
+}
+
 # Interactive mode (no -Path): Ask for optional File Hashing
-if (!($Path) -and !($Hash))
+if (!($Path) -and !($RamDisk) -and !($PersistentDisk) -and !($Hash))
 {
     $Answer = [System.Windows.Forms.MessageBox]::Show(
         "Calculate MD5 and SHA256 hashes of all allocated files?`n`nThis can take 15-20 minutes for a typical NetScaler disk image.",
@@ -502,6 +617,10 @@ New-Item "$OUTPUT_FOLDER" -ItemType Directory -Force | Out-Null
 
 # Create a record of your PowerShell session to a text file
 Start-Transcript -Path "$OUTPUT_FOLDER\Transcript.txt"
+if ($Yara -eq 'Y' -and !$script:SharpZipAvailable)
+{
+    Write-Host "[Warning] $script:SharpZipWarning" -ForegroundColor Yellow
+}
 
 # Get Start Time
 $script:StartTime = (Get-Date)
@@ -544,8 +663,23 @@ Function Stop-Analysis($Message)
     Write-Host ""
     Stop-Transcript
     $Host.UI.RawUI.WindowTitle = "$DefaultWindowsTitle"
-    Exit
+    Exit 1
 }
+
+if (!$InputImages -or $InputImages.Count -eq 0) { Stop-Analysis "No disk image was selected." }
+$FileSystems = @()
+$AnalysisFailed = $false
+$StructuredExportParams = $null
+$StructuredFiles = $null
+$ImageIndex = 0
+$PairedImages = ($RamDisk -and $PersistentDisk)
+foreach ($InputImage in $InputImages)
+{
+$ImageFilesystemStart = $FileSystems.Count
+$ImageIndex++
+$DiskImage = $InputImage.Path
+$ImageRole = $InputImage.Role
+$ImageTag = if ($PairedImages) { ('{0}-{1}' -f $ImageRole, $ImageIndex) -replace '[^A-Za-z0-9_-]', '_' } else { $null }
 
 # Input-Check
 if (!(Test-Path -LiteralPath "$DiskImage" -PathType Leaf))
@@ -564,6 +698,7 @@ if ($Extension -notin @(".vmdk", ".img", ".raw", ".dd", ".bin"))
 # Descriptor File (.vmdk) vs. Flat Extent (*-flat.vmdk)
 # Note: The Descriptor File is a small text file (~1KB) starting with '# Disk DescriptorFile' that references the extent(s) holding the actual data.
 $DiskImageItem = Get-Item -LiteralPath "$DiskImage"
+$DiskImage = $DiskImageItem.FullName
 $IsDescriptor = $false
 if ($Extension -eq ".vmdk" -and $DiskImageItem.Length -lt 1MB)
 {
@@ -654,8 +789,10 @@ $TargetArgs = $ImageFiles
 # mmls (media management listing) - Display the partition layout of a volume system (partition table)
 Write-Output "[Info]  Analyzing Partition Table ..."
 New-Item "$OUTPUT_FOLDER\mmls" -ItemType Directory -Force | Out-Null
-Invoke-TSK -FilePath $mmls -ArgumentList ($ImageArgs + $TargetArgs) -OutFile "$OUTPUT_FOLDER\mmls\mmls-all.txt" | Out-Null
-Invoke-TSK -FilePath $mmls -ArgumentList ($ImageArgs + @("-a") + $TargetArgs) -OutFile "$OUTPUT_FOLDER\mmls\mmls-allocated.txt" | Out-Null
+$MmlsAll = if ($PairedImages) { "$OUTPUT_FOLDER\mmls\mmls-$ImageTag-all.txt" } else { "$OUTPUT_FOLDER\mmls\mmls-all.txt" }
+$MmlsAllocated = if ($PairedImages) { "$OUTPUT_FOLDER\mmls\mmls-$ImageTag-allocated.txt" } else { "$OUTPUT_FOLDER\mmls\mmls-allocated.txt" }
+Invoke-TSK -FilePath $mmls -ArgumentList ($ImageArgs + $TargetArgs) -OutFile $MmlsAll | Out-Null
+Invoke-TSK -FilePath $mmls -ArgumentList ($ImageArgs + @("-a") + $TargetArgs) -OutFile $MmlsAllocated | Out-Null
 
 # DOS Partition Table
 # Offset Sector: 0
@@ -676,14 +813,14 @@ Invoke-TSK -FilePath $mmls -ArgumentList ($ImageArgs + @("-a") + $TargetArgs) -O
 
 # No partition table --> File System Image (e.g. NetScaler RAM disk /dev/md0)?
 $IsFsImage = $false
-if (!(Test-Path "$OUTPUT_FOLDER\mmls\mmls-all.txt") -or (Get-Item "$OUTPUT_FOLDER\mmls\mmls-all.txt").Length -eq 0)
+if (!(Test-Path "$MmlsAll") -or (Get-Item "$MmlsAll").Length -eq 0)
 {
     $IsFsImage = $true
 }
 
 # Check for FreeBSD Slice (0xa5) and get its Start Sector
 $Slices = @()
-foreach ($Line in Get-Content "$OUTPUT_FOLDER\mmls\mmls-allocated.txt")
+foreach ($Line in Get-Content "$MmlsAllocated")
 {
     if ($Line -match '^\d{3}:\s+\d{3}:\d{3}\s+(\d+)\s+(\d+)\s+(\d+)\s+.*FreeBSD \(0xa5\)')
     {
@@ -714,29 +851,37 @@ if ($Slices.Count -eq 0 -and !($IsFsImage))
 # 11956224 + 63 = 11956287 (/var)
 
 New-Item "$OUTPUT_FOLDER\fsstat" -ItemType Directory -Force | Out-Null
-$FileSystems = @()
 
 # File System Image (no partition table): UFS directly at offset 0 (e.g. NetScaler RAM disk /dev/md0)
 if ($IsFsImage)
 {
-    $FsstatFile = "$OUTPUT_FOLDER\fsstat\fsstat-0.txt"
+    $FsstatFile = if ($PairedImages) { "$OUTPUT_FOLDER\fsstat\fsstat-$ImageTag-0.txt" } else { "$OUTPUT_FOLDER\fsstat\fsstat-0.txt" }
     Invoke-TSK -FilePath $fsstat -ArgumentList ($ImageArgs + @("-o", "0") + $TargetArgs) -OutFile $FsstatFile | Out-Null
     $FsstatOutput = Get-Content $FsstatFile -Raw
 
     if ($FsstatOutput -match 'File System Type: (UFS \d)')
     {
         $FsType     = $Matches[1]
-        $MountPoint = if ($FsstatOutput -match 'Last Mount Point:[ \t]*(\S+)') { $Matches[1] } else { "/" }
+        $RecordedMountPoint = if ($FsstatOutput -match 'Last Mount Point:[ \t]*(\S+)') { $Matches[1] } else { "/" }
+        $MountPoint = if ($PairedImages -and $ImageRole -eq 'RAM') { "/" } else { $RecordedMountPoint }
         $VolumeName = if ($FsstatOutput -match 'Volume Name:[ \t]*(\S+)') { $Matches[1] } else { "" }
 
         Write-Output "[Info]  No partition table found --> File System Image: $FsType - $MountPoint (Offset: 0)"
 
+        $InventoryPrefix = if ($PairedImages) { "/$ImageTag/fs-0$($MountPoint.TrimEnd('/'))/" } else { $MountPoint.TrimEnd('/') + '/' }
+        if ($InventoryPrefix -eq '//') { $InventoryPrefix = '/' }
         $FileSystems += [PSCustomObject]@{
             Letter     = "-"
             Offset     = 0
             Type       = $FsType
             MountPoint = $MountPoint
+            RecordedMountPoint = $RecordedMountPoint
             VolumeName = $VolumeName
+            InventoryPrefix = $InventoryPrefix
+            SourceImage = $DiskImage
+            Role = $ImageRole
+            ImageArgs = @($ImageArgs)
+            TargetArgs = @($TargetArgs)
         }
     }
     else
@@ -750,7 +895,7 @@ foreach ($SliceStart in $Slices)
     Write-Output "[Info]  FreeBSD Slice (0xa5) found (Start Sector: $SliceStart)"
 
     # List BSD Disk Label
-    $BsdLabel = "$OUTPUT_FOLDER\mmls\mmls-bsd-$SliceStart.txt"
+    $BsdLabel = if ($PairedImages) { "$OUTPUT_FOLDER\mmls\mmls-$ImageTag-bsd-$SliceStart.txt" } else { "$OUTPUT_FOLDER\mmls\mmls-bsd-$SliceStart.txt" }
     Invoke-TSK -FilePath $mmls -ArgumentList ($ImageArgs + @("-t", "bsd", "-o", "$SliceStart") + $TargetArgs) -OutFile $BsdLabel | Out-Null
 
     foreach ($Line in Get-Content $BsdLabel)
@@ -765,7 +910,7 @@ foreach ($SliceStart in $Slices)
             foreach ($Offset in @(($SliceStart + $Start), $Start) | Select-Object -Unique)
             {
                 # fsstat - Displays the details associated with a file system (Filesystem Layer)
-                $FsstatFile = "$OUTPUT_FOLDER\fsstat\fsstat-$Offset.txt"
+                $FsstatFile = if ($PairedImages) { "$OUTPUT_FOLDER\fsstat\fsstat-$ImageTag-$Offset.txt" } else { "$OUTPUT_FOLDER\fsstat\fsstat-$Offset.txt" }
                 # Note: Variable names are case-insensitive --> do NOT use $Fsstat here (would overwrite $fsstat)
                 Invoke-TSK -FilePath $fsstat -ArgumentList ($ImageArgs + @("-o", "$Offset") + $TargetArgs) -OutFile $FsstatFile | Out-Null
                 $FsstatOutput = Get-Content $FsstatFile -Raw
@@ -773,19 +918,28 @@ foreach ($SliceStart in $Slices)
                 if ($FsstatOutput -match 'File System Type: (UFS \d)')
                 {
                     $FsType     = $Matches[1]
-                    $MountPoint = if ($FsstatOutput -match 'Last Mount Point:[ \t]*(\S+)') { $Matches[1] } else { "" }
+                    $RecordedMountPoint = if ($FsstatOutput -match 'Last Mount Point:[ \t]*(\S+)') { $Matches[1] } else { "" }
+                    $MountPoint = $RecordedMountPoint
                     $VolumeName = if ($FsstatOutput -match 'Volume Name:[ \t]*(\S+)') { $Matches[1] } else { "" }
 
                     if (!($MountPoint)) { $MountPoint = "/partition-$Letter" }
 
                     Write-Output "[Info]  Partition $($Letter): $FsType - $MountPoint ($VolumeName) (Offset: $Offset)"
 
+                    $InventoryPrefix = if ($PairedImages) { "/$ImageTag/fs-$Offset$($MountPoint.TrimEnd('/'))/" } else { $MountPoint.TrimEnd('/') + '/' }
+                    if ($InventoryPrefix -eq '//') { $InventoryPrefix = '/' }
                     $FileSystems += [PSCustomObject]@{
                         Letter     = $Letter
                         Offset     = $Offset
                         Type       = $FsType
                         MountPoint = $MountPoint
+                        RecordedMountPoint = $RecordedMountPoint
                         VolumeName = $VolumeName
+                        InventoryPrefix = $InventoryPrefix
+                        SourceImage = $DiskImage
+                        Role = $ImageRole
+                        ImageArgs = @($ImageArgs)
+                        TargetArgs = @($TargetArgs)
                     }
 
                     $Found = $true
@@ -805,10 +959,36 @@ foreach ($SliceStart in $Slices)
     }
 }
 
-if ($FileSystems.Count -eq 0)
+if ($FileSystems.Count -eq $ImageFilesystemStart)
 {
-    Stop-Analysis "No UFS file system found."
+    Stop-Analysis "No UFS file system found in $DiskImage."
 }
+if ($ImageRole -eq 'RAM' -and (!$IsFsImage -or ($FileSystems.Count - $ImageFilesystemStart) -ne 1))
+{
+    Stop-Analysis "-RamDisk must be one RAW UFS root filesystem at offset zero."
+}
+}
+
+$NamespacedFilesystems = $PairedImages -or $FileSystems.Count -gt 1
+if ($NamespacedFilesystems -and !$PairedImages)
+{
+    foreach ($FileSystem in $FileSystems)
+    {
+        $FileSystem.InventoryPrefix = "/Image-1/fs-$($FileSystem.Offset)$($FileSystem.MountPoint.TrimEnd('/'))/"
+    }
+}
+$Provenance = @($FileSystems | ForEach-Object {
+    [PSCustomObject]@{
+        SourceImage = $_.SourceImage
+        Role = $_.Role
+        FilesystemOffset = $_.Offset
+        Type = $_.Type
+        MountPoint = $_.MountPoint
+        RecordedMountPoint = $_.RecordedMountPoint
+        InventoryPrefix = $_.InventoryPrefix
+        VolumeName = $_.VolumeName
+    }
+})
 
 # fls - List file and directory names of volume
 New-Item "$OUTPUT_FOLDER\fls" -ItemType Directory -Force | Out-Null
@@ -820,17 +1000,19 @@ try
 {
     foreach ($FileSystem in $FileSystems)
     {
-        # Mount Point as prefix (e.g. /flash/nsconfig/ns.conf, /var/log/httpaccess.log)
-        $Name   = $FileSystem.MountPoint.Trim("/") -replace '[\\/:*?"<>|]', '_'
+        $Name = $FileSystem.MountPoint.Trim("/") -replace '[\\/:*?"<>|]', '_'
         if (!($Name)) { $Name = "root" }
-        $Prefix = ($FileSystem.MountPoint.TrimEnd("/")) + "/"
-        $Body   = "$OUTPUT_FOLDER\fls\1-fls_$Name.body"
+        if ($NamespacedFilesystems) { $Name = "$($FileSystem.Role)-$($FileSystem.Offset)-$Name" }
+        $Prefix = $FileSystem.InventoryPrefix
+        $Body = "$OUTPUT_FOLDER\fls\1-fls_$Name.body"
+        $FileSystem | Add-Member -NotePropertyName Bodyfile -NotePropertyValue $Body -Force
 
         Write-Output "[Info]  Processing $($FileSystem.MountPoint) ..."
-        $Result = Invoke-TSK -FilePath $fls -ArgumentList ($ImageArgs + @("-o", "$($FileSystem.Offset)", "-r", "-m", $Prefix) + $TargetArgs) -OutFile $Body
+        $Result = Invoke-TSK -FilePath $fls -ArgumentList (@($FileSystem.ImageArgs) + @("-o", "$($FileSystem.Offset)", "-r", "-m", $Prefix) + @($FileSystem.TargetArgs)) -OutFile $Body
 
-        if ($Result.StdErr)
+        if ($Result.ExitCode -ne 0 -or $Result.StdErr)
         {
+            $AnalysisFailed = $true
             $Result.StdErr | Out-File "$OUTPUT_FOLDER\fls\1-fls_$Name.err"
             Write-Host "[Alert] fls reported errors for $($FileSystem.MountPoint) (see 1-fls_$Name.err)" -ForegroundColor Yellow
         }
@@ -933,6 +1115,34 @@ finally
 }
 Move-Item -LiteralPath $Filtered -Destination $Timeline -Force
 
+if ($NamespacedFilesystems)
+{
+    $Utf8Timeline = "$Timeline.utf8"
+    $null = ConvertTo-Utf8Bodyfile -InFile $Timeline -OutFile $Utf8Timeline
+    $TimelineRecords = @(Import-Csv -LiteralPath $Utf8Timeline -Encoding UTF8)
+    foreach ($record in $TimelineRecords)
+    {
+        Set-NetScalerRecordProvenance -Record $record -Provenance $Provenance
+    }
+    if ($TimelineRecords.Count -gt 0)
+    {
+        $TimelineRecords | Export-Csv -LiteralPath $Timeline -Encoding UTF8 @CsvParams
+    }
+    else
+    {
+        $header = Get-Content -LiteralPath $Utf8Timeline -Encoding UTF8 -TotalCount 1
+        Set-Content -LiteralPath $Timeline -Encoding UTF8 -Value ($header + ',"InventoryPath","EvidencePath","SourceImage","Role","FilesystemOffset"')
+    }
+    Remove-Item -LiteralPath $Utf8Timeline -Force
+    Remove-Variable TimelineRecords
+}
+elseif ($Json -or $Csv)
+{
+    $Utf8Timeline = "$Timeline.utf8"
+    $null = ConvertTo-Utf8Bodyfile -InFile $Timeline -OutFile $Utf8Timeline
+    Move-Item -LiteralPath $Utf8Timeline -Destination $Timeline -Force
+}
+
 Write-Output "[Info]  $('{0:N0}' -f $Total) timeline entries"
 
 if ($Removed -gt 0)
@@ -957,7 +1167,7 @@ $Size = Get-FileSize((Get-Item "$Timeline").Length)
 Write-Output "[Info]  File Size (CSV): $Size"
 
 # XLSX
-if ($Total -lt 1048576)
+if ($Total -gt 0 -and $Total -lt 1048576)
 {
     Write-Output "[Info]  Creating XLSX ..."
     New-Item "$OUTPUT_FOLDER\Timeline" -ItemType Directory -Force | Out-Null
@@ -982,9 +1192,13 @@ if ($Total -lt 1048576)
     Remove-Variable IMPORT
     [System.GC]::Collect()
 }
-else
+elseif ($Total -ge 1048576)
 {
     Write-Host "[Alert] Timeline exceeds the Excel row limit (1,048,576). XLSX skipped. Use -StartDate/-EndDate or Timeline Explorer." -ForegroundColor Yellow
+}
+else
+{
+    Write-Output "[Info]  Timeline has no events in the requested range; XLSX skipped."
 }
 
 # Data Import
@@ -1029,51 +1243,147 @@ if ($Database -and (Test-Path "$Database") -and (Test-Path "$SCRIPT_DIR\Queries\
     New-Item "$LogDir\utf8" -ItemType Directory -Force | Out-Null
 
     # Current and rotated logs (e.g. ns.log, ns.log.0.gz). Only allocated files: data of deleted entries may be overwritten.
-    $Query = "SELECT Path, Inode FROM NetScaler WHERE Status = 'Allocated' AND Type = 'Regular File' AND regexp_matches(Path, '^/var/log/(ns[.]log|http[a-z-]*[.]log)([.][0-9]+)?([.]gz)?$') ORDER BY Path"
+    $Query = "SELECT Path, Inode FROM NetScaler WHERE Status = 'Allocated' AND Type = 'Regular File' AND regexp_matches(Path, '(^|/)var/log/(ns[.]log|http[a-z-]*[.]log)([.][0-9]+)?([.](gz|zip))?$') ORDER BY Path"
     $LogFiles = & $DuckDB $Database -csv -c $Query | ConvertFrom-Csv
+    if ($LASTEXITCODE -ne 0) { Stop-Analysis "Cannot enumerate collected log files." }
 
+    $LogReadStatus = @{}
+    $LogConversionStatus = @{}
     foreach ($LogFile in $LogFiles)
     {
-        # File system that contains the log (longest matching mount point)
-        $FileSystem = $FileSystems | Where-Object { $LogFile.Path.StartsWith($_.MountPoint.TrimEnd("/") + "/") } | Sort-Object { $_.MountPoint.Length } -Descending | Select-Object -First 1
-        if (!($FileSystem)) { continue }
+        $previousErrorPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Stop'
+        $PlainFiles = @()
+        $WorkingCopies = @()
+        $Raw = $null
+        try
+        {
+        # Per-filesystem inventory prefixes keep shadowed paths from different UFS volumes distinct.
+        $FileSystemMatches = @($FileSystems | Where-Object { $LogFile.Path.StartsWith($_.InventoryPrefix, [StringComparison]::Ordinal) })
+        if ($FileSystemMatches.Count -ne 1)
+        {
+            $AnalysisFailed = $true
+            Write-Host "[Alert] No unique filesystem provenance for log $($LogFile.Path)" -ForegroundColor Yellow
+            continue
+        }
+        $FileSystem = $FileSystemMatches[0]
 
         # icat - Output the contents of a file based on its inode number (byte-for-byte)
-        $Name = [IO.Path]::GetFileName($LogFile.Path)
+        $OriginalName = [IO.Path]::GetFileName($LogFile.Path)
+        $Name = "$($FileSystem.Role)_$($FileSystem.Offset)_$($LogFile.Inode)_$OriginalName"
         $Raw  = "$LogDir\raw\$Name"
-        $Result = Invoke-TSK -FilePath $icat -ArgumentList ($ImageArgs + @("-o", "$($FileSystem.Offset)") + $TargetArgs + @("$($LogFile.Inode)")) -OutFile $Raw
-        if ($Result.StdErr)
+        $LogReadStatus[$Raw] = 'Incomplete'
+        $LogConversionStatus[$Raw] = 'Incomplete'
+        $Result = Invoke-TSK -FilePath $icat -ArgumentList (@($FileSystem.ImageArgs) + @("-o", "$($FileSystem.Offset)") + @($FileSystem.TargetArgs) + @("$($LogFile.Inode)")) -OutFile $Raw
+        if ($Result.ExitCode -ne 0 -or $Result.StdErr)
         {
+            $AnalysisFailed = $true
             Write-Host "[Alert] icat reported errors for $($LogFile.Path)" -ForegroundColor Yellow
+            continue
         }
+        $LogReadStatus[$Raw] = 'Complete'
 
-        # Decompress rotated logs (*.gz)
-        $Plain = $Raw
-        if ($Name -like "*.gz")
+        # Decode compressed logs for conversion while retaining the original extracted bytes.
+        if ($OriginalName -like "*.gz")
         {
-            $Plain = "$LogDir\raw\$([IO.Path]::GetFileNameWithoutExtension($Name)).tmp"
+            $Plain = "$LogDir\raw\$Name.tmp"
+            $PlainFiles += [PSCustomObject]@{ Path = $Plain; Member = $null; Index = 1 }
             $In  = [IO.File]::OpenRead($Raw)
             $Gz  = New-Object IO.Compression.GZipStream($In, [IO.Compression.CompressionMode]::Decompress)
             $Out = [IO.File]::Create($Plain)
             try { $Gz.CopyTo($Out) } finally { $Out.Close(); $Gz.Close(); $In.Close() }
         }
+        elseif ($OriginalName -like "*.zip")
+        {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $archive = [System.IO.Compression.ZipFile]::OpenRead($Raw)
+            try
+            {
+                $memberIndex = 0
+                foreach ($entry in ($archive.Entries | Where-Object { !$_.FullName.EndsWith('/') }))
+                {
+                    $memberIndex++
+                    $Plain = "$LogDir\raw\$Name.tmp.$memberIndex"
+                    $PlainFiles += [PSCustomObject]@{ Path = $Plain; Member = $entry.FullName; Index = $memberIndex }
+                    $inputStream = $entry.Open()
+                    $outputStream = [IO.File]::Create($Plain)
+                    try { $inputStream.CopyTo($outputStream) } finally { $outputStream.Close(); $inputStream.Close() }
+                }
+                if ($memberIndex -eq 0) { throw "ZIP log has no file members: $OriginalName" }
+            }
+            finally { $archive.Dispose() }
+        }
+        else
+        {
+            $PlainFiles += [PSCustomObject]@{ Path = $Raw; Member = $null; Index = 1 }
+        }
 
         # Valid UTF-8 for DuckDB (attacker payloads may contain invalid bytes)
-        $Utf8Name = $Name -replace '\.gz$', ''
-        $Converted = ConvertTo-Utf8Bodyfile -InFile $Plain -OutFile "$LogDir\utf8\$Utf8Name"
-        if ($Converted -gt 0)
+        $Utf8BaseName = $Name -replace '[.](gz|zip)$', ''
+        foreach ($plainFile in $PlainFiles)
         {
-            Write-Host "[Alert] $Utf8Name`: $Converted line(s) w/ non-UTF-8 content (decoded as Latin-1)" -ForegroundColor Yellow
+            $Utf8Name = $Utf8BaseName
+            if ($plainFile.Member) { $Utf8Name += '_{0}_{1}' -f $plainFile.Index, ([IO.Path]::GetFileName($plainFile.Member) -replace '[^A-Za-z0-9._-]', '_') }
+            $WorkingCopies += "$LogDir\utf8\$Utf8Name"
+            $Converted = ConvertTo-Utf8Bodyfile -InFile $plainFile.Path -OutFile "$LogDir\utf8\$Utf8Name"
+            if ($Converted -gt 0)
+            {
+                Write-Host "[Alert] $Utf8Name`: $Converted line(s) w/ non-UTF-8 content (decoded as Latin-1)" -ForegroundColor Yellow
+            }
+            if ($plainFile.Path -ne $Raw) { Remove-Item $plainFile.Path -Force }
         }
-        if ($Plain -ne $Raw) { Remove-Item $Plain -Force }
+        $LogConversionStatus[$Raw] = 'Complete'
+        }
+        catch
+        {
+            $AnalysisFailed = $true
+            Write-Host "[Error] Cannot extract or decode $($LogFile.Path): $($_.Exception.Message)" -ForegroundColor Red
+            foreach ($workingCopy in $WorkingCopies)
+            {
+                if (Test-Path -LiteralPath $workingCopy) { Remove-Item -LiteralPath $workingCopy -Force }
+            }
+        }
+        finally
+        {
+            foreach ($plainFile in $PlainFiles)
+            {
+                if ($plainFile.Path -ne $Raw -and (Test-Path -LiteralPath $plainFile.Path))
+                {
+                    Remove-Item -LiteralPath $plainFile.Path -Force
+                }
+            }
+            $ErrorActionPreference = $previousErrorPreference
+        }
     }
 
-    # Hashes of the extracted logs (evidence copies)
-    Get-ChildItem "$LogDir\raw" -File | Get-FileHash -Algorithm SHA256 | Select-Object @{n='File';e={Split-Path $_.Path -Leaf}}, Hash | Export-Csv "$LogDir\SHA256.csv" @CsvParams
+    # Hashes of raw extracted log evidence with the same exact filesystem provenance used for icat.
+    $LogHashes = New-Object System.Collections.Generic.List[object]
+    foreach ($LogFile in $LogFiles)
+    {
+        $FileSystemMatches = @($FileSystems | Where-Object { $LogFile.Path.StartsWith($_.InventoryPrefix, [StringComparison]::Ordinal) })
+        if ($FileSystemMatches.Count -ne 1) { continue }
+        $FileSystem = $FileSystemMatches[0]
+        $OriginalName = [IO.Path]::GetFileName($LogFile.Path)
+        $RawName = "$($FileSystem.Role)_$($FileSystem.Offset)_$($LogFile.Inode)_$OriginalName"
+        $RawPath = "$LogDir\raw\$RawName"
+        if (!(Test-Path -LiteralPath $RawPath)) { continue }
+        $LogHashes.Add([PSCustomObject]@{
+            File = $RawName
+            EvidencePath = $LogFile.Path
+            SourceImage = $FileSystem.SourceImage
+            Role = $FileSystem.Role
+            FilesystemOffset = $FileSystem.Offset
+            Inode = $LogFile.Inode
+            SHA256 = (Get-FileHash -LiteralPath $RawPath -Algorithm SHA256).Hash
+            ReadStatus = $LogReadStatus[$RawPath]
+            ConversionStatus = $LogConversionStatus[$RawPath]
+        })
+    }
+    $LogHashes | Export-Csv "$LogDir\SHA256.csv" -Encoding UTF8 @CsvParams
     Write-Output "[Info]  $(@($LogFiles).Count) log file(s) extracted"
 
     # Import into DuckDB
-    if (@($LogFiles).Count -gt 0)
+    if (@(Get-ChildItem -LiteralPath "$LogDir\utf8" -File).Count -gt 0)
     {
         $env:LOGFILES = "$LogDir\utf8\*"
         & $DuckDB $Database -f "$SCRIPT_DIR\Queries\Logs.sql"
@@ -1091,12 +1401,17 @@ if ($Database -and (Test-Path "$Database") -and (Test-Path "$SCRIPT_DIR\Queries\
             }
 
             # Log Coverage per Log Type (oldest/newest log write)
-            $CoverageQuery = "SELECT regexp_extract(Path, '^/var/log/([a-z-]+[.]log)', 1) AS Log, strftime(MIN(LastModificationTime), '%Y-%m-%d %H:%M:%S') AS Oldest, strftime(MAX(LastModificationTime), '%Y-%m-%d %H:%M:%S') AS Newest, COUNT(*) AS Files FROM NetScaler WHERE Status = 'Allocated' AND regexp_matches(Path, '^/var/log/(ns[.]log|http[a-z-]*[.]log)([.][0-9]+)?([.]gz)?$') GROUP BY ALL ORDER BY Log"
+            $CoverageQuery = "SELECT regexp_extract(Path, 'var/log/([a-z-]+[.]log)', 1) AS Log, strftime(MIN(LastModificationTime), '%Y-%m-%d %H:%M:%S') AS Oldest, strftime(MAX(LastModificationTime), '%Y-%m-%d %H:%M:%S') AS Newest, COUNT(*) AS Files FROM NetScaler WHERE Status = 'Allocated' AND regexp_matches(Path, '(^|/)var/log/(ns[.]log|http[a-z-]*[.]log)([.][0-9]+)?([.](gz|zip))?$') GROUP BY ALL ORDER BY Log"
             $Coverage = & $DuckDB $Database -csv -c $CoverageQuery | ConvertFrom-Csv
             foreach ($Entry in $Coverage)
             {
                 Write-Host "[Alert] Local $($Entry.Log) coverage: $($Entry.Oldest) UTC - $($Entry.Newest) UTC ($($Entry.Files) files)" -ForegroundColor Yellow
             }
+        }
+        else
+        {
+            $AnalysisFailed = $true
+            Write-Host "[Error] Log import failed." -ForegroundColor Red
         }
     }
 }
@@ -1111,6 +1426,7 @@ if ($Hash -and $Database -and (Test-Path "$Database") -and (Test-Path "$SCRIPT_D
     $FileList = "$OUTPUT_FOLDER\Hashes\FileList.csv"
     $SqlPath  = $FileList -replace "'", "''"
     & $DuckDB $Database -c "COPY (SELECT Path, Inode, Bytes FROM NetScaler WHERE Status = 'Allocated' AND Type = 'Regular File' AND NOT Orphan ORDER BY Path) TO '$SqlPath' (HEADER, DELIMITER ',')"
+    if ($LASTEXITCODE -ne 0) { Stop-Analysis "Cannot enumerate allocated files for hashing." }
     $Files = Import-Csv $FileList -Encoding UTF8
     $Total = @($Files).Count
     Write-Output "[Info]  $('{0:N0}' -f $Total) allocated regular files"
@@ -1128,18 +1444,25 @@ if ($Hash -and $Database -and (Test-Path "$Database") -and (Test-Path "$SCRIPT_D
             Write-Progress -Activity "Calculating File Hashes" -Status "$i / $Total" -PercentComplete ($i / $Total * 100)
         }
 
-        # File system that contains the file (longest matching mount point)
+        # Resolve the source filesystem from its unique image/offset inventory namespace.
         $FileSystem = $null
+        $AmbiguousFileSystem = $false
         foreach ($Fs in $FileSystems)
         {
-            if ($File.Path.StartsWith($Fs.MountPoint.TrimEnd("/") + "/") -and (!$FileSystem -or $Fs.MountPoint.Length -gt $FileSystem.MountPoint.Length))
+            if ($File.Path.StartsWith($Fs.InventoryPrefix, [StringComparison]::Ordinal))
             {
-                $FileSystem = $Fs
+                if ($FileSystem) { $AmbiguousFileSystem = $true }
+                else { $FileSystem = $Fs }
             }
         }
-        if (!($FileSystem)) { continue }
+        if (!$FileSystem -or $AmbiguousFileSystem)
+        {
+            $AnalysisFailed = $true
+            Write-Host "[Alert] No unique filesystem provenance for hash $($File.Path)" -ForegroundColor Yellow
+            continue
+        }
 
-        $Key = "$($FileSystem.Offset):$($File.Inode)"
+        $Key = "$($FileSystem.SourceImage):$($FileSystem.Offset):$($File.Inode)"
         if (!($Cache.ContainsKey($Key)))
         {
             if ([Int64]$File.Bytes -eq 0)
@@ -1149,15 +1472,18 @@ if ($Hash -and $Database -and (Test-Path "$Database") -and (Test-Path "$SCRIPT_D
             }
             else
             {
-                $Cache[$Key] = Get-TSKFileHash -ArgumentList ($ImageArgs + @("-o", "$($FileSystem.Offset)") + $TargetArgs + @("$($File.Inode)"))
+                $Cache[$Key] = Get-TSKFileHash -ArgumentList (@($FileSystem.ImageArgs) + @("-o", "$($FileSystem.Offset)") + @($FileSystem.TargetArgs) + @("$($File.Inode)"))
                 if ($Cache[$Key].Error) { $Errors++ }
             }
         }
 
         $Results.Add([PSCustomObject]@{
-            Path   = $File.Path
-            Inode  = $File.Inode
-            MD5    = $Cache[$Key].MD5
+            Path = $File.Path
+            SourceImage = $FileSystem.SourceImage
+            Role = $FileSystem.Role
+            FilesystemOffset = $FileSystem.Offset
+            Inode = $File.Inode
+            MD5 = $Cache[$Key].MD5
             SHA256 = $Cache[$Key].SHA256
         })
     }
@@ -1167,6 +1493,7 @@ if ($Hash -and $Database -and (Test-Path "$Database") -and (Test-Path "$SCRIPT_D
     $Results | Export-Csv $HashFile -Encoding UTF8 @CsvParams
     if ($Errors -gt 0)
     {
+        $AnalysisFailed = $true
         Write-Host "[Alert] $Errors file(s) could not be read by icat (MD5/SHA256 empty)" -ForegroundColor Yellow
     }
 
@@ -1177,6 +1504,101 @@ if ($Hash -and $Database -and (Test-Path "$Database") -and (Test-Path "$SCRIPT_D
     {
         Write-Output "[Info]  $('{0:N0}' -f $Cache.Count) unique files hashed --> NetScaler.MD5, NetScaler.SHA256"
     }
+    else
+    {
+        $AnalysisFailed = $true
+        Write-Host "[Error] File hash import failed." -ForegroundColor Red
+    }
+}
+
+if ($Database -and (Test-Path -LiteralPath $Database))
+{
+    & $DuckDB $Database -c "ALTER TABLE NetScaler ADD COLUMN InventoryPath VARCHAR; ALTER TABLE NetScaler ADD COLUMN SourceImage VARCHAR; ALTER TABLE NetScaler ADD COLUMN Role VARCHAR; ALTER TABLE NetScaler ADD COLUMN FilesystemOffset BIGINT; UPDATE NetScaler SET InventoryPath = Path;"
+    if ($LASTEXITCODE -ne 0) { Stop-Analysis "Cannot create filesystem provenance columns." }
+    foreach ($origin in $Provenance)
+    {
+        $prefixSql = $origin.InventoryPrefix -replace "'", "''"
+        $mountSql = ($origin.MountPoint.TrimEnd('/') + '/') -replace "'", "''"
+        $imageSql = $origin.SourceImage -replace "'", "''"
+        $roleSql = $origin.Role -replace "'", "''"
+        $first = $origin.InventoryPrefix.Length + 1
+        & $DuckDB $Database -c "UPDATE NetScaler SET Path = '$mountSql' || substr(InventoryPath, $first), SourceImage = '$imageSql', Role = '$roleSql', FilesystemOffset = $($origin.FilesystemOffset) WHERE starts_with(InventoryPath, '$prefixSql');"
+        if ($LASTEXITCODE -ne 0) { Stop-Analysis "Cannot associate file records with $($origin.SourceImage)." }
+    }
+    $bodySql = Get-Content -LiteralPath "$SCRIPT_DIR\Queries\Bodyfile.sql" -Raw
+    $timelineView = $bodySql.Substring($bodySql.IndexOf('CREATE OR REPLACE VIEW Timeline'))
+    $timelineView = $timelineView.Replace(', Path, FileName', ', SourceImage, Role, FilesystemOffset, Path, FileName')
+    & $DuckDB $Database -c $timelineView
+    if ($LASTEXITCODE -ne 0) { Stop-Analysis "Cannot update timeline provenance." }
+}
+
+# Optional YARA scan; defer failure exit until structured exports have recorded all completed work.
+$YaraFailed = $false
+if ($Yara -eq 'Y')
+{
+    try
+    {
+        $YaraFiles = New-Object System.Collections.Generic.List[object]
+        foreach ($FileSystem in $FileSystems)
+        {
+            foreach ($file in (Get-NetScalerYaraFilesFromBodyfile -Bodyfile $FileSystem.Bodyfile -FileSystem $FileSystem -SourceImage $FileSystem.SourceImage))
+            {
+                $YaraFiles.Add($file)
+            }
+        }
+        $null = Invoke-NetScalerYaraScan -Files $YaraFiles.ToArray() -RuleDirectory "$SCRIPT_DIR\YARA" -YaraPath $script:YaraPath -SharpZipLibPath $script:SharpZipLibPath -OutputDirectory $OUTPUT_FOLDER
+    }
+    catch
+    {
+        $YaraFailed = $true
+        $YaraOutput = "$OUTPUT_FOLDER\YARA"
+        New-Item -ItemType Directory -Path $YaraOutput -Force | Out-Null
+        if (!(Test-Path -LiteralPath "$YaraOutput\Errors.csv"))
+        {
+            $failure = [PSCustomObject]@{ EvidencePath = $null; SourceImage = $null; Role = $null; FilesystemOffset = $null; Inode = $null; Stage = 'inventory'; Error = $_.Exception.Message }
+            Export-NetScalerYaraResults -MatchDirectory $YaraOutput -MatchRecords @() -FailureRecords @($failure)
+        }
+        Write-Host "[Error] YARA scan failed. See $YaraOutput\Errors.csv" -ForegroundColor Red
+    }
+}
+
+# Optional structured export containing the timeline, per-file metadata, optional hashes,
+# lossless log records, diagnostics, reports, and per-filesystem source provenance.
+if ($Json -or $Csv)
+{
+    $StructuredFiles = $null
+    if ($Database -and (Test-Path "$Database"))
+    {
+        $StructuredFiles = "$OUTPUT_FOLDER\StructuredFiles.csv"
+        $StructuredFilesSql = $StructuredFiles -replace "'", "''"
+        & $DuckDB $Database -c "COPY (SELECT * FROM NetScaler ORDER BY Path, Inode) TO '$StructuredFilesSql' (HEADER, DELIMITER ',')"
+        if ($LASTEXITCODE -ne 0) { Stop-Analysis "Cannot export collected file metadata." }
+    }
+
+    $StructuredExportParams = @{
+        OutputDirectory = $OUTPUT_FOLDER
+        TimelinePath = $Timeline
+        FileMetadataPath = $StructuredFiles
+        HashPath = "$OUTPUT_FOLDER\Hashes\FileHashes.csv"
+        LogHashPath = "$OUTPUT_FOLDER\Logs\SHA256.csv"
+        LogDirectory = "$OUTPUT_FOLDER\Logs"
+        Provenance = $Provenance
+        Json = $Json
+        Csv = $Csv
+    }
+}
+
+if ($YaraFailed -or $AnalysisFailed)
+{
+    Write-Host "[Error] Analysis incomplete; inspect the transcript and YARA errors." -ForegroundColor Red
+    Stop-Transcript
+    if ($StructuredExportParams)
+    {
+        Export-NetScalerStructuredResults @StructuredExportParams
+        if ($StructuredFiles -and (Test-Path -LiteralPath $StructuredFiles)) { Remove-Item -LiteralPath $StructuredFiles -Force }
+    }
+    $Host.UI.RawUI.WindowTitle = "$DefaultWindowsTitle"
+    exit 1
 }
 
 # Launching DuckDB UI (w/ Interactive Notebooks) --> http://localhost:4213/
@@ -1222,6 +1644,11 @@ Write-Output "$ElapsedTime"
 # Stop logging
 Write-Host ""
 Stop-Transcript
+if ($StructuredExportParams)
+{
+    Export-NetScalerStructuredResults @StructuredExportParams
+    if ($StructuredFiles -and (Test-Path -LiteralPath $StructuredFiles)) { Remove-Item -LiteralPath $StructuredFiles -Force }
+}
 Start-Sleep 0.5
 
 # MessageBox UI
@@ -1250,217 +1677,3 @@ if ($Result -eq "OK" )
 
 #############################################################################################################################################################################################
 #############################################################################################################################################################################################
-
-# SIG # Begin signature block
-# MIInawYJKoZIhvcNAQcCoIInXDCCJ1gCAQExCzAJBgUrDgMCGgUAMGkGCisGAQQB
-# gjcCAQSgWzBZMDQGCisGAQQBgjcCAR4wJgIDAQAABBAfzDtgWUsITrck0sYpfvNR
-# AgEAAgEAAgEAAgEAAgEAMCEwCQYFKw4DAhoFAAQUaGd524yxZtnrL0NHUP0Q6wQJ
-# 9FOggiCkMIIGGjCCBAKgAwIBAgIQYh1tDFIBnjuQeRUgiSEcCjANBgkqhkiG9w0B
-# AQwFADBWMQswCQYDVQQGEwJHQjEYMBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMS0w
-# KwYDVQQDEyRTZWN0aWdvIFB1YmxpYyBDb2RlIFNpZ25pbmcgUm9vdCBSNDYwHhcN
-# MjEwMzIyMDAwMDAwWhcNMzYwMzIxMjM1OTU5WjBUMQswCQYDVQQGEwJHQjEYMBYG
-# A1UEChMPU2VjdGlnbyBMaW1pdGVkMSswKQYDVQQDEyJTZWN0aWdvIFB1YmxpYyBD
-# b2RlIFNpZ25pbmcgQ0EgUjM2MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKC
-# AYEAmyudU/o1P45gBkNqwM/1f/bIU1MYyM7TbH78WAeVF3llMwsRHgBGRmxDeEDI
-# ArCS2VCoVk4Y/8j6stIkmYV5Gej4NgNjVQ4BYoDjGMwdjioXan1hlaGFt4Wk9vT0
-# k2oWJMJjL9G//N523hAm4jF4UjrW2pvv9+hdPX8tbbAfI3v0VdJiJPFy/7XwiunD
-# 7mBxNtecM6ytIdUlh08T2z7mJEXZD9OWcJkZk5wDuf2q52PN43jc4T9OkoXZ0arW
-# ZVeffvMr/iiIROSCzKoDmWABDRzV/UiQ5vqsaeFaqQdzFf4ed8peNWh1OaZXnYvZ
-# QgWx/SXiJDRSAolRzZEZquE6cbcH747FHncs/Kzcn0Ccv2jrOW+LPmnOyB+tAfiW
-# u01TPhCr9VrkxsHC5qFNxaThTG5j4/Kc+ODD2dX/fmBECELcvzUHf9shoFvrn35X
-# Gf2RPaNTO2uSZ6n9otv7jElspkfK9qEATHZcodp+R4q2OIypxR//YEb3fkDn3Uay
-# WW9bAgMBAAGjggFkMIIBYDAfBgNVHSMEGDAWgBQy65Ka/zWWSC8oQEJwIDaRXBeF
-# 5jAdBgNVHQ4EFgQUDyrLIIcouOxvSK4rVKYpqhekzQwwDgYDVR0PAQH/BAQDAgGG
-# MBIGA1UdEwEB/wQIMAYBAf8CAQAwEwYDVR0lBAwwCgYIKwYBBQUHAwMwGwYDVR0g
-# BBQwEjAGBgRVHSAAMAgGBmeBDAEEATBLBgNVHR8ERDBCMECgPqA8hjpodHRwOi8v
-# Y3JsLnNlY3RpZ28uY29tL1NlY3RpZ29QdWJsaWNDb2RlU2lnbmluZ1Jvb3RSNDYu
-# Y3JsMHsGCCsGAQUFBwEBBG8wbTBGBggrBgEFBQcwAoY6aHR0cDovL2NydC5zZWN0
-# aWdvLmNvbS9TZWN0aWdvUHVibGljQ29kZVNpZ25pbmdSb290UjQ2LnA3YzAjBggr
-# BgEFBQcwAYYXaHR0cDovL29jc3Auc2VjdGlnby5jb20wDQYJKoZIhvcNAQEMBQAD
-# ggIBAAb/guF3YzZue6EVIJsT/wT+mHVEYcNWlXHRkT+FoetAQLHI1uBy/YXKZDk8
-# +Y1LoNqHrp22AKMGxQtgCivnDHFyAQ9GXTmlk7MjcgQbDCx6mn7yIawsppWkvfPk
-# KaAQsiqaT9DnMWBHVNIabGqgQSGTrQWo43MOfsPynhbz2Hyxf5XWKZpRvr3dMapa
-# ndPfYgoZ8iDL2OR3sYztgJrbG6VZ9DoTXFm1g0Rf97Aaen1l4c+w3DC+IkwFkvjF
-# V3jS49ZSc4lShKK6BrPTJYs4NG1DGzmpToTnwoqZ8fAmi2XlZnuchC4NPSZaPATH
-# vNIzt+z1PHo35D/f7j2pO1S8BCysQDHCbM5Mnomnq5aYcKCsdbh0czchOm8bkinL
-# rYrKpii+Tk7pwL7TjRKLXkomm5D1Umds++pip8wH2cQpf93at3VDcOK4N7EwoIJB
-# 0kak6pSzEu4I64U6gZs7tS/dGNSljf2OSSnRr7KWzq03zl8l75jy+hOds9TWSenL
-# bjBQUGR96cFr6lEUfAIEHVC1L68Y1GGxx4/eRI82ut83axHMViw1+sVpbPxg51Tb
-# nio1lB93079WPFnYaOvfGAA0e0zcfF/M9gXr+korwQTh2Prqooq2bYNMvUoUKD85
-# gnJ+t0smrWrb8dee2CvYZXD5laGtaAxOfy/VKNmwuWuAh9kcMIIGazCCBNOgAwIB
-# AgIRAIxBnpO/K86siAYoO3YZvTwwDQYJKoZIhvcNAQEMBQAwVDELMAkGA1UEBhMC
-# R0IxGDAWBgNVBAoTD1NlY3RpZ28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQ
-# dWJsaWMgQ29kZSBTaWduaW5nIENBIFIzNjAeFw0yNDExMTQwMDAwMDBaFw0yNzEx
-# MTQyMzU5NTlaMFcxCzAJBgNVBAYTAkRFMRYwFAYDVQQIDA1OaWVkZXJzYWNoc2Vu
-# MRcwFQYDVQQKDA5NYXJ0aW4gV2lsbGluZzEXMBUGA1UEAwwOTWFydGluIFdpbGxp
-# bmcwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQDRn27mnIzB6dsJFLMe
-# xQQNRd8aMv73DTla68G6Q8u+V2TY1JQ/Z4j2oCI9ATW3K3P7NAPdlE0QmtdjC0F/
-# 74jsfil/i8LwxuyT034wabViZKUcodmKsEFhM9am8W5kUgLuC5FIK4wNOq5TfzYd
-# HTyJu1eR2XuSDoMp0wg45mOuFNBbYB8DVBtHxobvWq4eCs3lUxX07wR3Qr2Utb92
-# w8eU2vKr2Ss9xIh/YvM4UxgBpO1I6O+W2tAB5mmynIgoCfX7mu6iD3A+AhpQ9Gv2
-# 09G83y8FPrFJIWU77TTehErbPjZ074xXwrlEkhnGUCk1w+KiNtZHaSn0X+vnhqJ7
-# otBxQZQAESlhWXpDKCunnnVnVgwvVWtccAhxZO95eif6Vss/UhCaBZ26szlneGtF
-# eTClI4+k3mqfWuodtXjHc8ohAclWp7XVywliwhCFEsAcFkpkCyivey0sqEfrwiMn
-# Ry1elH1S37XcQaav5+bt4KxtIXuOVEx3vM9MHdlraW0y1on5E8i4tagdI45TH0LU
-# 080ubc2MKqq6ZXtplTu1wdF2Cgy3hfSSLkJscRWApvpvOO6Vtc4jTG/AO6iqN5M6
-# Swd+g40XtsxBD/gSk9kMqkgJ1pD1Gp5gkHnP1veut+YgJ9xWcRDJI7vcis9qsXwt
-# VybeOCh56rTQvC/Tf6BJtiieEQIDAQABo4IBszCCAa8wHwYDVR0jBBgwFoAUDyrL
-# IIcouOxvSK4rVKYpqhekzQwwHQYDVR0OBBYEFIxyZAmEHl7uAfEwbB4nzI8MCCLb
-# MA4GA1UdDwEB/wQEAwIHgDAMBgNVHRMBAf8EAjAAMBMGA1UdJQQMMAoGCCsGAQUF
-# BwMDMEoGA1UdIARDMEEwNQYMKwYBBAGyMQECAQMCMCUwIwYIKwYBBQUHAgEWF2h0
-# dHBzOi8vc2VjdGlnby5jb20vQ1BTMAgGBmeBDAEEATBJBgNVHR8EQjBAMD6gPKA6
-# hjhodHRwOi8vY3JsLnNlY3RpZ28uY29tL1NlY3RpZ29QdWJsaWNDb2RlU2lnbmlu
-# Z0NBUjM2LmNybDB5BggrBgEFBQcBAQRtMGswRAYIKwYBBQUHMAKGOGh0dHA6Ly9j
-# cnQuc2VjdGlnby5jb20vU2VjdGlnb1B1YmxpY0NvZGVTaWduaW5nQ0FSMzYuY3J0
-# MCMGCCsGAQUFBzABhhdodHRwOi8vb2NzcC5zZWN0aWdvLmNvbTAoBgNVHREEITAf
-# gR1td2lsbGluZ0BsZXRoYWwtZm9yZW5zaWNzLmNvbTANBgkqhkiG9w0BAQwFAAOC
-# AYEAZ0dBMMwluWGb+MD1rGWaPtaXrNZnlZqOZxgbdrMLBKAQr0QGcILCVIZ4SZYa
-# evT5yMR6jFGSAjgaFtnk8ZpbtGwig/ed/C/D1Ne8SZyffdtALns/5CHxMnU8ks7u
-# t7dsR6zFD4/bmljuoUoi55W6/XU/1pr+tqRaZGJvjSKJQCN9MhFAvXSpPPqRsj27
-# ze1+KYIBF1/L0BW0HS0d9ZhGSUoEwqMDLpQf2eqJFyyyzWt21VVhLF6mgZ1dE5tC
-# LZY7ERzx6/h5N7F0w361oigizMbCMdST29XOc5mB8q6Cye7OmEfM2jByRWa+cd4R
-# ycsN2p2wHRukpq48iX+tPVKmHwNKf+upuKPDQAeV4J7gUCtevIsOtoyiC2+amimu
-# 81o424Dl+NsAyCLz0SXvNAhVvtU73H61gtoPa/SWouem2S+bzp7oGvGPop/9mh4C
-# Xki6LVeDH3hDM8hZsJg/EToIWiDozTc2yWqwV4Ozyd4x5Ix8lckXMgWuyWcxmLK1
-# RmKpMIIGgjCCBGqgAwIBAgIQNsKwvXwbOuejs902y8l1aDANBgkqhkiG9w0BAQwF
-# ADCBiDELMAkGA1UEBhMCVVMxEzARBgNVBAgTCk5ldyBKZXJzZXkxFDASBgNVBAcT
-# C0plcnNleSBDaXR5MR4wHAYDVQQKExVUaGUgVVNFUlRSVVNUIE5ldHdvcmsxLjAs
-# BgNVBAMTJVVTRVJUcnVzdCBSU0EgQ2VydGlmaWNhdGlvbiBBdXRob3JpdHkwHhcN
-# MjEwMzIyMDAwMDAwWhcNMzgwMTE4MjM1OTU5WjBXMQswCQYDVQQGEwJHQjEYMBYG
-# A1UEChMPU2VjdGlnbyBMaW1pdGVkMS4wLAYDVQQDEyVTZWN0aWdvIFB1YmxpYyBU
-# aW1lIFN0YW1waW5nIFJvb3QgUjQ2MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIIC
-# CgKCAgEAiJ3YuUVnnR3d6LkmgZpUVMB8SQWbzFoVD9mUEES0QUCBdxSZqdTkdizI
-# CFNeINCSJS+lV1ipnW5ihkQyC0cRLWXUJzodqpnMRs46npiJPHrfLBOifjfhpdXJ
-# 2aHHsPHggGsCi7uE0awqKggE/LkYw3sqaBia67h/3awoqNvGqiFRJ+OTWYmUCO2G
-# AXsePHi+/JUNAax3kpqstbl3vcTdOGhtKShvZIvjwulRH87rbukNyHGWX5tNK/WA
-# BKf+Gnoi4cmisS7oSimgHUI0Wn/4elNd40BFdSZ1EwpuddZ+Wr7+Dfo0lcHflm/F
-# DDrOJ3rWqauUP8hsokDoI7D/yUVI9DAE/WK3Jl3C4LKwIpn1mNzMyptRwsXKrop0
-# 6m7NUNHdlTDEMovXAIDGAvYynPt5lutv8lZeI5w3MOlCybAZDpK3Dy1MKo+6aEtE
-# 9vtiTMzz/o2dYfdP0KWZwZIXbYsTIlg1YIetCpi5s14qiXOpRsKqFKqav9R1R5vj
-# 3NgevsAsvxsAnI8Oa5s2oy25qhsoBIGo/zi6GpxFj+mOdh35Xn91y72J4RGOJEoq
-# zEIbW3q0b2iPuWLA911cRxgY5SJYubvjay3nSMbBPPFsyl6mY4/WYucmyS9lo3l7
-# jk27MAe145GWxK4O3m3gEFEIkv7kRmefDR7Oe2T1HxAnICQvr9sCAwEAAaOCARYw
-# ggESMB8GA1UdIwQYMBaAFFN5v1qqK0rPVIDh2JvAnfKyA2bLMB0GA1UdDgQWBBT2
-# d2rdP/0BE/8WoWyCAi/QCj0UJTAOBgNVHQ8BAf8EBAMCAYYwDwYDVR0TAQH/BAUw
-# AwEB/zATBgNVHSUEDDAKBggrBgEFBQcDCDARBgNVHSAECjAIMAYGBFUdIAAwUAYD
-# VR0fBEkwRzBFoEOgQYY/aHR0cDovL2NybC51c2VydHJ1c3QuY29tL1VTRVJUcnVz
-# dFJTQUNlcnRpZmljYXRpb25BdXRob3JpdHkuY3JsMDUGCCsGAQUFBwEBBCkwJzAl
-# BggrBgEFBQcwAYYZaHR0cDovL29jc3AudXNlcnRydXN0LmNvbTANBgkqhkiG9w0B
-# AQwFAAOCAgEADr5lQe1oRLjlocXUEYfktzsljOt+2sgXke3Y8UPEooU5y39rAARa
-# AdAxUeiX1ktLJ3+lgxtoLQhn5cFb3GF2SSZRX8ptQ6IvuD3wz/LNHKpQ5nX8hjsD
-# LRhsyeIiJsms9yAWnvdYOdEMq1W61KE9JlBkB20XBee6JaXx4UBErc+YuoSb1SxV
-# f7nkNtUjPfcxuFtrQdRMRi/fInV/AobE8Gw/8yBMQKKaHt5eia8ybT8Y/Ffa6HAJ
-# yz9gvEOcF1VWXG8OMeM7Vy7Bs6mSIkYeYtddU1ux1dQLbEGur18ut97wgGwDiGin
-# CwKPyFO7ApcmVJOtlw9FVJxw/mL1TbyBns4zOgkaXFnnfzg4qbSvnrwyj1NiurMp
-# 4pmAWjR+Pb/SIduPnmFzbSN/G8reZCL4fvGlvPFk4Uab/JVCSmj59+/mB2Gn6G/U
-# YOy8k60mKcmaAZsEVkhOFuoj4we8CYyaR9vd9PGZKSinaZIkvVjbH/3nlLb0a7SB
-# IkiRzfPfS9T+JesylbHa1LtRV9U/7m0q7Ma2CQ/t392ioOssXW7oKLdOmMBl14su
-# VFBmbzrt5V5cQPnwtd3UOTpS9oCG+ZZheiIvPgkDmA8FzPsnfXW5qHELB43ET7HH
-# FHeRPRYrMBKjkb8/IN7Po0d0hQoF4TeMM+zYAJzoKQnVKOLg8pZVPT8wgganMIIE
-# j6ADAgECAhEAkKwIciD9xafEa1zHDfc9BjANBgkqhkiG9w0BAQwFADBXMQswCQYD
-# VQQGEwJHQjEYMBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMS4wLAYDVQQDEyVTZWN0
-# aWdvIFB1YmxpYyBUaW1lIFN0YW1waW5nIFJvb3QgUjQ2MB4XDTI2MDMyNTAwMDAw
-# MFoXDTQxMDMyNDIzNTk1OVowVTELMAkGA1UEBhMCR0IxGDAWBgNVBAoTD1NlY3Rp
-# Z28gTGltaXRlZDEsMCoGA1UEAxMjU2VjdGlnbyBQdWJsaWMgVGltZSBTdGFtcGlu
-# ZyBDQSBSNDEwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQCu5EqiAa2C
-# HGL5Zi1bmgPM8NUXwYZJ+BtQqHps43GLTC+sjVLypsBh+8uv+TLkgtVGD//vSmA0
-# qrzELf9YRCh2MTAA/aGaQZKGg0BRCmziR3pbCnvgWjtGXBDUyn3j3K2lZAO8KxgF
-# tlxwOYEAkL+CCqK4v9zzTl8ZwzDpPMiDIFa5THk8an1ieF5I09cXNrPQw+1ER1li
-# ThaG0z6FrOpqwxZWmPRZQBw2E32878UB1bL0Zp91vuWZgsMpNNiPCoBj0/1F+LE8
-# +NRokfqacFI0F2tftrRB2W7HQClLR9zjxFbWb5be2rceIfNyHUUfKGIvMI2NzoxS
-# lxXnFqUG887D8W1Cj8DFok688JKxWvHR/9aQykSbd+9Vutj36ij2sgq/125wTpUZ
-# /AgC0ph50bRs7gFrUyaXE9wSsOqMvCCC+sEm7vd/BemSG0TSHNXSmyCba+FCzeke
-# WX03TRIcF3Laqd0Rw24OH7jpei4zaGhcI7nfdhBA4c8RScxNY6jeHLHHmSMMTk9W
-# qn7H4dLhUBP5YEwbgbN4uv1i9ltTnHli8t1xHV0StX9BFgrnmunTX19kUXY1H5OR
-# JbRZyZDdvm1oZyteDj0SnMozr+YSmdIleDUTXdfoY7b2taz8s2+QbOxLxcahEIYG
-# Wzqu6h955tKwcANHcZ4gTmAhT3btuOiQsQIDAQABo4IBbjCCAWowHwYDVR0jBBgw
-# FoAU9ndq3T/9ARP/FqFsggIv0Ao9FCUwHQYDVR0OBBYEFDp0pQxnxkJQwv21/Me7
-# KTSC9Hq5MA4GA1UdDwEB/wQEAwIBhjASBgNVHRMBAf8ECDAGAQH/AgEAMBMGA1Ud
-# JQQMMAoGCCsGAQUFBwMIMCMGA1UdIAQcMBowCAYGZ4EMAQQCMA4GDCsGAQQBsjEB
-# AgEDCDBMBgNVHR8ERTBDMEGgP6A9hjtodHRwOi8vY3JsLnNlY3RpZ28uY29tL1Nl
-# Y3RpZ29QdWJsaWNUaW1lU3RhbXBpbmdSb290UjQ2LmNybDB8BggrBgEFBQcBAQRw
-# MG4wRwYIKwYBBQUHMAKGO2h0dHA6Ly9jcnQuc2VjdGlnby5jb20vU2VjdGlnb1B1
-# YmxpY1RpbWVTdGFtcGluZ1Jvb3RSNDYucDdjMCMGCCsGAQUFBzABhhdodHRwOi8v
-# b2NzcC5zZWN0aWdvLmNvbTANBgkqhkiG9w0BAQwFAAOCAgEAMt5SR2bxngNm+N8o
-# c6Gq76Gx1c235fkX7jw8Ho9MAkJGADerHE7dhsBXttqmzgr/7ZZahZSykGRPhPY1
-# crj028kB8KzO0dKC2qQBAwtfgqMLKkkX/6bYq2uT33eD6ByAp2/XKD0LcmZh0kKe
-# cvSBr6ln9ajX6u1dnx2fA7xEKy1M3qBhfQSUWLtjs2nFt0ELVLptzTlX9ID0cL+i
-# OPfdboZ3CelT+JXKVKR2Sge0d4YiFAtPZkfSo8z1Z1x7y/Z9mwMIlBAnyuWXs4Ys
-# NuxdrYIt/QxE31PDOJ9DesS4Bc7H9OTORlEV/AvfiF/VepKZpira1MzLYuCw+uoL
-# Zn/pkpvd+CvNTS+mEHjBJNa6WK1j8qXFu+jIq+sG9QILHiyB6p/xpHrkJu8zkw39
-# 3+VqF9eKlTY2VjRxdycZLrVemZ4Yp3wi33b+W58CllH3HqjmowlZ7SOrgmx8YwYO
-# kgrHsXOQHyBp6O4FRb8In0+FzjT7ElGie9V7CfhL3IlVFZ4zjuKsZtH1iU3fGu4z
-# /JnOGT6sCb0BbTqe/uhvpFCQBdH5xPGIA/LrbQUXjU2tWJgHhTIqnN/HvHyOHi5t
-# M4zP3nhgh2rJ6Kqq2xsHBeNYs/R18xQ8DeIg+c90Eoaeh0YlN1KU8AyYol3K9M+q
-# Y5ez8syd/7ZlrRnoVewgH3P1pcswggbiMIIEyqADAgECAhEA507yVbBQT/rbpt/3
-# /IujFTANBgkqhkiG9w0BAQwFADBVMQswCQYDVQQGEwJHQjEYMBYGA1UEChMPU2Vj
-# dGlnbyBMaW1pdGVkMSwwKgYDVQQDEyNTZWN0aWdvIFB1YmxpYyBUaW1lIFN0YW1w
-# aW5nIENBIFI0MTAeFw0yNjAzMjUwMDAwMDBaFw0zNzA2MjQyMzU5NTlaMHIxCzAJ
-# BgNVBAYTAkdCMRcwFQYDVQQIEw5HcmVhdGVyIExvbmRvbjEYMBYGA1UEChMPU2Vj
-# dGlnbyBMaW1pdGVkMTAwLgYDVQQDEydTZWN0aWdvIFB1YmxpYyBUaW1lIFN0YW1w
-# aW5nIFNpZ25lciBSMzcwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQCy
-# /8NtS9xQ2UUtBRF32bj7VK3n4m50Uqjk/zTciSziYV40H1LKah0/oEklYG42E4VC
-# P3DvsBUB6DmpCkDZ0jCnZBPIEevaH15ZJOQwFWP2ZXr5YjlJpb68Nlbs+ElNvKx3
-# 2/1YHde3qqUSLybjulxPLz6T85+HOIqK7M1Bep8LspyhEP/q6nw5kGxTSrGvufme
-# H+JF8CnVBcVMFA40FlIYh0cDJVFhhfTfdWgLy/vWuLMQoKkf3s/FvByf16r0rtby
-# Hm/iemwxSioJL9zyZDDKUNAbHXl0dhXo2VxUV2NcPXWXuoKsjL+6cfk6Vm2DHnxA
-# lFdFsaBDIF1JOkSnC6PeLlBznZn2buF3vIIYJcq6N/zeFRCk4/HXDz7zgRsRRMdU
-# B+rhyk5FoZaBjw0nLq3GZ3fClLUx5es5pUAxzNODMBn7JkFYip2BAGBPER5eV0RO
-# hk6tGTG+fUiMiV+vgjg1YnP5FvnYWyEtWeQD/B2hp3vz0RvtdkM0p3igyadzrfpO
-# Bq5ppVk/YsuhTQkP99ivneHAGfi5e7lmxJ+meoBPrRLuzMmb81rzzbESjJHMsn5R
-# Vtc6Ucs7rcMqQC13PUIO7BbGBETV2ufCmV6lPTp3P7XJOvmnUCRTPbVvMTpxP/z+
-# SOHg4/OCBhiqs4FA9+4oQvlkk9w32NGASli9GWrm5wIDAQABo4IBjjCCAYowHwYD
-# VR0jBBgwFoAUOnSlDGfGQlDC/bX8x7spNIL0erkwHQYDVR0OBBYEFGEQ6XoSr1HE
-# hdTyz6R0D1DNIK/4MA4GA1UdDwEB/wQEAwIGwDAMBgNVHRMBAf8EAjAAMBYGA1Ud
-# JQEB/wQMMAoGCCsGAQUFBwMIMEoGA1UdIARDMEEwCAYGZ4EMAQQCMDUGDCsGAQQB
-# sjEBAgEDCDAlMCMGCCsGAQUFBwIBFhdodHRwczovL3NlY3RpZ28uY29tL0NQUzBK
-# BgNVHR8EQzBBMD+gPaA7hjlodHRwOi8vY3JsLnNlY3RpZ28uY29tL1NlY3RpZ29Q
-# dWJsaWNUaW1lU3RhbXBpbmdDQVI0MS5jcmwwegYIKwYBBQUHAQEEbjBsMEUGCCsG
-# AQUFBzAChjlodHRwOi8vY3J0LnNlY3RpZ28uY29tL1NlY3RpZ29QdWJsaWNUaW1l
-# U3RhbXBpbmdDQVI0MS5jcnQwIwYIKwYBBQUHMAGGF2h0dHA6Ly9vY3NwLnNlY3Rp
-# Z28uY29tMA0GCSqGSIb3DQEBDAUAA4ICAQAD6j2N0azN+hl6k6bKB5/U6VuSOs93
-# ZBb3Pczy9VtBIKu4947Z5GwL0aFngIxl+GSuLFrJgPruBCRvKJEJsm7kv+LQ1COV
-# CEG9tZ+IRtr4ocUoa53lgdFaENlS0N4wgkZkbQEPv+x+1lSjYh+T4JeL9mUznT7E
-# rc6Sp5dWLka5sMP/m3GZi6oJPdPcsCKWagH7m2H2xDGIyHJC5PdH9phvi/Kmhkkt
-# iSVTNNqVeV5bWdX2zhRE6UTfz0IcMoCL996lFIydXxOCE4MNDHDM0as4lnTiT/KH
-# MccO6l8c9TnUVgmpci9ar1IABZ2U1XUkYjGGSn9MC3EHDP9V39VuBVvZ33/BEV/E
-# WSRrf07T7jFplKX+gQr/UOqPGMlE7ZJ72UaUkNJy7bVl3bcLKzdpjIHzLkf/4MVa
-# 1V7w8wqCv5W4gOnRGTlud5UMARbRM8BPxR/CXYXoMmIOD8pmTk2axgRL4LG8Xtuc
-# hISdCHRmtacAmLGq5XSYSVTHTXADlO48iDKh3HM2r98LSF6f0sG12d8V9Jn7C3wD
-# UieOxuKj4MdWrW+hiJU2kF87v6eH00HgCFFc2V0+CvfOCMn7juzS41jLaINcBlKW
-# Q/fKb/uDLfWOW73z1I2lFY7Xj8tQ1XYtK5eREjWItM8jpl1cbQOc88btR+0XS2Tm
-# boE/141+va2PWzGCBjEwggYtAgEBMGkwVDELMAkGA1UEBhMCR0IxGDAWBgNVBAoT
-# D1NlY3RpZ28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29kZSBT
-# aWduaW5nIENBIFIzNgIRAIxBnpO/K86siAYoO3YZvTwwCQYFKw4DAhoFAKB4MBgG
-# CisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQBgjcC
-# AQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwIwYJKoZIhvcNAQkEMRYE
-# FEGpc6mfz7GeOG8ZFuU4GUk+TCG0MA0GCSqGSIb3DQEBAQUABIICAAu+kyltoe5V
-# L5ElrXqS4B6+2eQENLV9fh+GtS8ngr/hPbEuBpNu6KZOiGPHnxFEL25mF9z9td8S
-# 98dANZKWHo419MhjW7pWxm0LXn8TLwIuBdiLttF+0jhG+Ck6N4c9DdpU2+L7NaMm
-# 7LThaowQzKUxEaL7WwPrQ+yrXXhIffwVJ9/bOxRoi950tXa63boG3Zk7cWBFnLaX
-# Dw8rqzTOOMtwM1W7BLRkpQCWPQ/zQNfbC1z0kF/E0/r25pjFoltzykNCeAvKtJi+
-# yOqyEOdFNYZ/HqumHjXgTxWqYIvjZ+x+AkIYxsj2Uz4Fxa395LYJaxnZY0EKwHdZ
-# 61QukXkL/rHA5FagocYYFYzyLo70UlxI44f11N8AqWe0yNYpBljS6J4cRUKXD21P
-# fBhIp3YadbH/yxQECRG5nn17/kfY0RQNMv32SC8PqAysEAbtbWLZ/9XRWqWRaFe9
-# LU2eAOp/tO0rnTAMiUv9fvDYHNvs2uAjaEDvoqmlh1DOhgzZdpim0k+702tLmvPU
-# tnGwSt7B92V4xZJwkf+TNvU5zsu3JopRD/hHls0uB7ueG/qOopFqUz4IGKZAVvtI
-# Vpx1ZsLcUSZ8c7p3UQU5Pbcqb0x7vFXQCsFvzb4h0qCevjkz6CYXzY0HmXiU5LNP
-# joGAcxE5eJROTASflLDs7itbzYccXOpUoYIDIzCCAx8GCSqGSIb3DQEJBjGCAxAw
-# ggMMAgEBMGowVTELMAkGA1UEBhMCR0IxGDAWBgNVBAoTD1NlY3RpZ28gTGltaXRl
-# ZDEsMCoGA1UEAxMjU2VjdGlnbyBQdWJsaWMgVGltZSBTdGFtcGluZyBDQSBSNDEC
-# EQDnTvJVsFBP+tum3/f8i6MVMA0GCWCGSAFlAwQCAgUAoHkwGAYJKoZIhvcNAQkD
-# MQsGCSqGSIb3DQEHATAcBgkqhkiG9w0BCQUxDxcNMjYxMTIzMDU0MzI0WjA/Bgkq
-# hkiG9w0BCQQxMgQwq5S5RusWa21TwrXps0jOe3CzvmsLGP06iYirgBq2mlZ6KLqR
-# MRHGOFDOk/odmXEFMA0GCSqGSIb3DQEBAQUABIICACSVFK8XElCSzEvcL+VShq5O
-# 4Mjb2UOokRfLer4Y7eEDhPIWfkjpg2p8I12i2vrKrgwX3GRKdrDgJ6ghZfzVJ7EU
-# 2fsySdk3Oh8btl2igkydjqKJCuJUBoJd72xG/oUg5/xLVTo/knRJVM+HC+nU6ihe
-# 3YTOEudevi3xZP90YfbhUUWt8rYVXMKkDBZz8f1Warb+yg6TQC5McD19SJMVUYLP
-# ieZRtoou+Chx9SFdDTU1clcU77Qn53gFD7LgiRpMpeVz/4aydbbgUZnHrqWjVkhB
-# qH1Tv09TrHX0vCp1mQNn3ZgNcu6mhuZv9vT9wiEeRw9+Lrmsr7k4rEkPMSg1g56o
-# CBr+JakYcZTcNU+9Krz2vcieQFIqfrM1unpmnFP7zYSEAISXoVjzOJe3StawuCSA
-# fGB0tvLAoPurbYAdPT/JJAai0tENrxu9sL9n8eZdGV1AU/johpS7rN4JQlTCbNNR
-# QAeebAe90IJQ99X9U9J1N69HJImBNFTASMsU0dK0H3koi8c5F7AgRTlJRwpBVFmy
-# GLZRQ5MWiKiNVUPvPMW2gGZoDY1UAY5IWcZVCU4PoqbaYS1CXHX/yGtOcKRGsBi9
-# 4KE/r4bc8SNg/uo2ekD/zWsF9SA6XIkBZS7/DslQ+yG0NZ0CN1btDfdVRieElTHv
-# GKiB3Rue8fi7sZzIPT69
-# SIG # End signature block

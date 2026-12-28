@@ -1,0 +1,20 @@
+Bundled webshell detection rules
+===============================
+
+Upstream: https://github.com/Neo23x0/signature-base/tree/1e703c529e2cad86c564aed3b973f7b5ffcdcc32/yara
+Revision: 1e703c529e2cad86c564aed3b973f7b5ffcdcc32
+
+The ten .yar files in this directory are unmodified copies of the upstream
+files whose names contain "webshell" at the revision above. They are NOT
+covered by this repository's MIT license. Their rule-level author, reference,
+copyright and license metadata remain intact. Credit belongs to the authors
+named in each rule, including Florian Roth / Nextron Systems and the
+signature-base contributors.
+
+The upstream Detection Rule License (DRL) 1.1 is reproduced in LICENSE.
+Keep this notice, LICENSE and rule metadata when redistributing these rules.
+Match reports retain the rule's author and complete metadata, including any
+rule-specific license and references.
+
+Rules are supplied as-is, can produce false positives, and are not proof that
+a file is malicious or that an unmatched image is clean. Review matches.

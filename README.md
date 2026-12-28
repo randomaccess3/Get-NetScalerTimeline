@@ -1,4 +1,4 @@
-<p align="center"><a href="https://github.com/PowerShell/PowerShell"><img src="https://img.shields.io/badge/Language-Powershell-blue" style="text-align:center;display:block;"></a> <a href="https://github.com/LETHAL-FORENSICS/Get-NetScalerTimeline/releases/latest"><img src="https://img.shields.io/github/v/release/LETHAL-FORENSICS/Get-NetScalerTimeline?label=Release&color=blue" style="text-align:center;display:block;"></a> <img src="https://img.shields.io/badge/Maintenance%20Level-Actively%20Developed-brightgreen" style="text-align:center;display:block;"> <img src="https://img.shields.io/badge/Digital%20Signature-Valid-brightgreen" style="text-align:center;display:block;"> <a href="https://x.com/LETHAL_DFIR"><img src="https://img.shields.io/twitter/follow/LETHAL_DFIR?style=social" style="text-align:center;display:block;"></a></p>  
+<p align="center"><a href="https://github.com/PowerShell/PowerShell"><img src="https://img.shields.io/badge/Language-Powershell-blue" style="text-align:center;display:block;"></a> <a href="https://github.com/LETHAL-FORENSICS/Get-NetScalerTimeline/releases/latest"><img src="https://img.shields.io/github/v/release/LETHAL-FORENSICS/Get-NetScalerTimeline?label=Release&color=blue" style="text-align:center;display:block;"></a> <img src="https://img.shields.io/badge/Maintenance%20Level-Actively%20Developed-brightgreen" style="text-align:center;display:block;"> <a href="https://x.com/LETHAL_DFIR"><img src="https://img.shields.io/twitter/follow/LETHAL_DFIR?style=social" style="text-align:center;display:block;"></a></p>
 
 # Get-NetScalerTimeline
 
@@ -16,12 +16,18 @@ Get-NetScalerTimeline.ps1 is a PowerShell script utilized to simplify the creati
 * **RAW File System Images:** RAW images without partition table (`*.img`, `*.raw`, `*.dd`, `*.bin`), e.g. a dd image of the NetScaler RAM disk `/dev/md0` (incl. `/etc` and `/netscaler`), are detected automatically
 * **File System Timeline:** Bodyfile (fls) and timeline (mactime) in UTC, ISO 8601, as CSV and XLSX
 * **DuckDB Database:** Bodyfile import with file type, status (allocated/deleted), orphan files, symbolic link targets and human-readable timestamps (UTC)
-* **Log Extraction:** Extracts `ns.log`, `httpaccess*.log` and `httperror*.log` (incl. rotated `.gz` archives) directly from the image, byte-for-byte, with SHA256 hashes of the evidence copies
+* **Log Extraction:** Extracts `ns.log`, `httpaccess*.log` and `httperror*.log` (incl. rotated `.gz`/`.zip` archives) directly from the image, byte-for-byte, with SHA256 hashes of the evidence copies
 * **Log Poisoning Detection (CVE-2026-88771):** Searches the extracted logs for fake `pitboss` heartbeat messages followed by shell operators
 * **Log Coverage:** Reports how far back the local logs go, because NetScaler rotates its logs quickly
 * **File Hashing (optional):** MD5 and SHA256 of all allocated regular files, read directly from the image and hashed in memory (no files are extracted)
 * **Robust Handling of Evidence Data:** Native tool output is written byte-for-byte (no re-encoding by PowerShell), non-UTF-8 file names are preserved, pipe characters in file names are handled
 * **DuckDB UI:** Launches the DuckDB UI (interactive notebooks) at the end of the analysis. The DuckDB `ui` extension is downloaded on first use (internet access required).
+* **Optional YARA scanning:** Scans readable regular files directly from every supplied image, writes JSON/CSV matches with provenance, MAC timestamps and SHA1/SHA256, and quarantines matches in encrypted ZIPs (password: `infected`).
+* **Structured exports:** Optional JSON and CSV exports include collected metadata, timelines, logs (including gzip/ZIP contents), hashes and diagnostic reports. Original evidence copies and existing outputs are retained.
+* **Paired images:** Analyze the RAM disk and persistent disk together without mounting either image; preserve image and partition provenance, including overlapping paths.
+
+The PowerShell and Python implementations are independent. Modified PowerShell
+scripts must be signed locally if your execution policy requires a valid signature.
 
 ## Requirements
 
@@ -62,6 +68,37 @@ Tested on Windows 11 Pro (x64) with Windows PowerShell 5.1 and PowerShell 7.7.0.
    ```
 
 6. Optional: Adjust the Excel color scheme in `Config.json`.
+
+### Python
+
+The Python implementation from the `python-tsk-port` branch is also included as
+`Get-NetScalerTimeline.py`, matching the PowerShell script's basename. It uses native Python bindings for TSK, libvmdk and
+DuckDB; it does not invoke PowerShell, Perl or forensic command-line tools.
+Use Python 3.10+ and install into a virtual environment:
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
+```
+
+Native bindings may require a compiler and the platform's development headers
+if wheels are unavailable. For optional YARA scanning, install
+`requirements-yara.txt` instead; it adds `yara-python` and `pyzipper`.
+
+PowerShell YARA scanning instead requires the YARA command-line tool. For
+password-protected ZIP archives, it uses the optional managed .NET library
+**SharpZipLib**. The built-in
+PowerShell `Compress-Archive` module has no password/encryption option.
+If SharpZipLib is unavailable, the script warns at startup, continues scanning
+and records match details, but does **not** export matching files to archives.
+To enable archives, provide a compatible `ICSharpCode.SharpZipLib.dll` and its
+runtime dependencies under `Tools/SharpZipLib/`; they are not automatically
+downloaded. No 7-Zip executable is used. See the YARA section below for rule
+licensing and evidence handling.
+Alternatively, supply `-SharpZipLibPath "C:\Libraries\ICSharpCode.SharpZipLib.dll"`.
+Choose the assembly and dependencies compatible with your PowerShell/.NET
+runtime; the managed library is not bundled.
 
 Folder structure:
 
@@ -150,8 +187,124 @@ RAW file system image of the RAM disk (`/dev/md0`), incl. MD5 and SHA256 file ha
 | `-Hash` | Optional. Calculates MD5 and SHA256 of all allocated regular files. Each file is read by a separate icat process, which can take 15-20 minutes for a typical NetScaler disk image. |
 | `-StartDate` | Optional. Only include events on or after this date (yyyy-MM-dd, UTC). |
 | `-EndDate` | Optional. Only include events on or before this date (yyyy-MM-dd, UTC). |
+| `-RamDisk`, `-PersistentDisk` | Analyze the RAW UFS RAM root and persistent disk together; supply both instead of `-Path`. |
+| `-Yara` | Optional YARA scanning, disabled by default. Use `-Yara Y` to enable it. |
+| `-SharpZipLibPath` | Optional path to the manually provisioned managed ZIP library; used only with `-Yara Y`. |
+| `-Json`, `-Csv` | Optional additional structured exports. Both may be supplied. |
 
-> **Note:** `-StartDate`/`-EndDate` only limit the mactime timeline (CSV/XLSX). The DuckDB database always contains the complete bodyfile.
+> **Note:** Date filters limit exported timelines, not the complete bodyfile or DuckDB database.
+
+### Paired RAM and persistent disk analysis
+
+Supply explicit roles instead of guessing them from filenames:
+
+```bash
+python Get-NetScalerTimeline.py --ramdisk md0.img --persistent-disk da0.img --output-dir ./case --json --csv
+```
+
+```powershell
+.\Get-NetScalerTimeline.ps1 -RamDisk "D:\Evidence\md0.img" -PersistentDisk "D:\Evidence\da0.img" -OutputDir "D:\Cases\IR-001" -Json -Csv
+```
+
+Use either a single image (`PATH` in Python / `-Path` in PowerShell) or both
+role-specific arguments, not a mixture. The RAM image is the RAW UFS root
+filesystem `/`. Persistent UFS partitions retain their recorded mount points,
+typically `/flash`, `/proc` and `/var`, following the layout in
+[netscaler-imager](https://github.com/randomaccess3/netscaler-imager).
+Missing mount metadata is reported with a partition-specific fallback rather
+than silently guessing a path. Check these reports when analyzing an unusual
+layout.
+
+Both images are read through TSK without mounting or modifying evidence.
+Symlinks within images are recorded, not followed into the host filesystem.
+The combined timeline is chronological; image and
+filesystem provenance distinguish duplicate paths/inodes. Files hidden below
+live mount points remain available for forensic review, rather than being
+silently discarded as they would be in a mounted overlay. Partition reports
+and intermediate evidence copies remain separated.
+
+### YARA scanning and quarantine
+
+Scanning is **off by default** (`N`). Enable it explicitly:
+
+```bash
+python Get-NetScalerTimeline.py evidence.img --yara Y --json --csv
+python Get-NetScalerTimeline.py --ramdisk md0.img --persistent-disk da0.img --yara
+```
+
+```powershell
+.\Get-NetScalerTimeline.ps1 -Path "D:\Evidence\da0.img" -Yara Y -Json -Csv
+```
+
+`YARA/` contains the unmodified webshell-named rule files from
+Neo23x0/signature-base. Their separate **Detection Rule License 1.1**, upstream
+revision, and acknowledgements are in `YARA/LICENSE` and `YARA/NOTICE`;
+the repository's MIT license does not replace the rule license. Match reports
+retain rule author and metadata. Python supports `--yara-rules DIRECTORY`
+for a different set of `.yar` files.
+
+Each run writes **both** `YARA/Matches.json` and `YARA/Matches.csv`, even with
+no matches. Records identify the full evidence path, source image, filesystem
+offset, inode, allocation status, available MAC/birth timestamps in UTC,
+SHA1/SHA256, matching rule and attribution, and quarantine archive. Epoch-zero
+timestamps are treated as unavailable, not invented.
+
+All readable regular files are scanned, including recoverable deleted and
+orphan files. Reallocated deleted names are not attributed to their replacement
+content. Symlinks and device files are not followed. Read failures and scan
+failures are reported and make the run incomplete; no arbitrary file-size
+limit silently excludes files. Rules can themselves impose size conditions.
+
+Matched bytes are stored in password-protected ZIPs under the run's `YARA/`
+directory, separated by provenance. The file's basename has its SHA256
+appended; host-unsafe characters and overly long names are sanitized while
+the original path remains in the reports. Temporary scan copies are removed
+on normal completion or handled failure. The known password **`infected`**
+is for safe sample handling, not confidential storage. Do not execute matches;
+use an isolated analysis environment. Abrupt process termination or a host
+crash can leave temporary files, so use a protected temporary volume.
+
+With PowerShell, if SharpZipLib is not available at startup, the script warns
+and continues scanning but does not export matching sample files. Match records
+identify this with an empty archive path and a `QuarantineStatus` explaining
+the skipped archive. Python's `pyzipper` dependency is declared in
+`requirements-yara.txt`.
+
+### JSON and CSV exports
+
+```bash
+python Get-NetScalerTimeline.py evidence.img --hash --json --csv
+```
+
+```powershell
+.\Get-NetScalerTimeline.ps1 -Path "D:\Evidence\da0.img" -Hash -Json -Csv
+```
+
+Either format can be requested alone or both together. These are **additive**
+exports: existing bodyfiles, raw logs, databases and timelines are preserved.
+JSON is an array, including for empty results; CSV has a header. Structured
+log records retain source/member identity, line numbers and text; gzip and
+ZIP logs are unpacked for conversion without replacing their byte-for-byte
+raw copies. Invalid UTF-8 is decoded as Latin-1 with a diagnostic. Treat
+CSV evidence as untrusted text when opening it in spreadsheet software.
+
+Python writes database tables/views under `Exports/`, the date-filtered
+timeline as `Timeline/Timeline.json` and/or `.csv`, and log lines under
+`Logs/Records.*` in each filesystem's working directory. Image and filesystem
+reports, log hash manifests, file hash results, diagnostics and transcript
+records are also exported. The DuckDB timeline retains all dates regardless
+of the requested export date range.
+
+PowerShell writes separate JSON arrays and/or CSV tables under `Exports/`
+for `Timeline`, `FileMetadata`, `Hashes`, `LogHashes`, `Logs`, `Diagnostics`,
+`PartitionAndFilesystemReports`, `Provenance`, and `Transcript`. Internal
+bodyfiles keep image/partition inventory prefixes to prevent ambiguous reads;
+exported paths use the logical NetScaler namespace with separate provenance.
+
+For Python, other existing options are `--hash`, `--start-date YYYY-MM-DD`,
+`--end-date YYYY-MM-DD`, `--output-dir DIRECTORY`, and optional `--ui`.
+Python supports flat/split/sparse VMDKs and validated parent chains through
+libvmdk; PowerShell retains its existing flat-extent VMDK support.
 
 ![File-Dialog](Screenshots/06.png)  
 **Fig 6:** File Dialog Browser (Interactive Mode)  
